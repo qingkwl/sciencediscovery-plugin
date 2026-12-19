@@ -74,6 +74,30 @@ with zipfile.ZipFile(sys.argv[1]) as archive, sync_playwright() as pw:
     canvas.wait_for(timeout=5000)
     assert not page.get_by_role("alert").count()
     assert original == canvas.screenshot()
+    formats = "PDB · mmCIF · CIF · SDF · MOL2 · XYZ，单个文件不超过 20 MB"
+    open_local = page.get_by_role("button", name="打开本地文件")
+    assert open_local.get_attribute("title") == formats, open_local.get_attribute("title")
     assert not errors, errors
+    empty = browser.new_page()
+    empty_errors = []
+    empty.on("pageerror", lambda exc: empty_errors.append(str(exc)))
+    payload = json.dumps({}).replace("<", r"\u003c")
+    empty.set_content(f'<div id="root"></div><script type="application/json" id="data">{payload}</script>')
+    empty.evaluate("""() => {
+        window.OffscreenCanvas = undefined;
+        const original = HTMLCanvasElement.prototype.getContext;
+        HTMLCanvasElement.prototype.getContext = function(kind, ...args) {
+            if (kind.includes("webgl")) return null;
+            return original.call(this,kind,...args);
+        };
+    }""")
+    empty.add_style_tag(content=archive.read(assets+"reader.css").decode())
+    for name in ("3Dmol.js", "reader.js"):
+        empty.add_script_tag(content=archive.read(assets+name).decode())
+    drop_hint = empty.locator(".drop span").inner_text()
+    assert drop_hint == formats, drop_hint
+    assert "20 MB" in drop_hint
+    assert not empty_errors, empty_errors
+    print("local file entry title and empty-state hint OK")
     print(sample.name, count, "atoms, rotation, focus, Escape, reset and recovery OK")
     browser.close()
