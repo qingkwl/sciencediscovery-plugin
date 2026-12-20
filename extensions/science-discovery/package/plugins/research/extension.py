@@ -3057,6 +3057,9 @@ def checkpoint(d):
             actions[1] = action("恢复标准预算" if d.get("extended") else "提高预算",
                                 "ed_budget_" + token, type="text")
         if d.get("adjust"):
+            # The original swaps its actions for the form's own cancel + confirm;
+            # here the second key folds the box, and confirming stays available.
+            actions[1] = action("收起调整", "ed_fold_" + token, type="text")
             # The note stays where the step is: a change typed here goes through
             # the same edit path as the same sentence sent from the composer.
             blocks.append(
@@ -5012,7 +5015,7 @@ class Research:
                 await recovery.put(ops, STATE, state, expected_version=snapshot.version)
                 await self.repaint(ops, d)
                 return receipt
-            if key.startswith(("ed_yes_", "ed_stop_", "ed_edit_", "ed_retry_", "ed_budget_", "ed_adjust_")):
+            if key.startswith(("ed_yes_", "ed_stop_", "ed_edit_", "ed_retry_", "ed_budget_", "ed_adjust_", "ed_fold_")):
                 d = state.get("design")
                 if (
                     not d
@@ -5040,6 +5043,8 @@ class Research:
                     d["manualCeiling"] = True
                 elif key.startswith("ed_edit_"):
                     d["adjust"] = True
+                elif key.startswith("ed_fold_"):
+                    d.pop("adjust", None)
                 elif key.startswith("ed_adjust_"):
                     # The value typed into the card's own input box takes the
                     # same edit path as the same sentence sent from the composer.

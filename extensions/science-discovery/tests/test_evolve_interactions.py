@@ -318,6 +318,11 @@ class CardEditInput(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([b.events["ui.press_enter"]["id"] for b in boxes], ["ed_adjust_" + token])
         self.assertEqual(boxes[0].events["ui.press_enter"]["args"], {})
         self.assertIn("回车", " ".join(n.props.get("value", "") for n in _nodes(ui.checkpoint(self.plan), "Text")))
+        # While the box is open the key that opened it gives way to one that closes it.
+        clicked = [b.events["ui.click"]["id"] for b in _nodes(ui.checkpoint(self.plan), "Button")]
+        self.assertEqual([k.split("_", 2)[:2] for k in clicked], [["ed", "yes"], ["ed", "fold"], ["ed", "stop"]])
+        labels = [b.props["value"] for b in _nodes(ui.checkpoint(self.plan), "Button")]
+        self.assertEqual(labels, ["核对预算", "收起调整", "取消"])
 
     async def test_card_input_applies_an_edit_and_closes_the_box(self):
         self.plan.update(kind="program", adjust=True, rounds=3, local=False)
@@ -338,6 +343,19 @@ class CardEditInput(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(repaint.await_args.args[1]["id"], before["id"])
         self.assertEqual({k: v for k, v in saved.items() if k != "rounds"},
                          {k: v for k, v in before.items() if k != "rounds" and k != "adjust"})
+
+    async def test_card_input_can_be_folded_without_sending_anything(self):
+        self.plan["adjust"] = True
+        before = copy.deepcopy(self.state)
+        key = "ed_fold_" + ui.checkpoint_token(self.plan)
+        ops = self.ops()
+        with patch.object(ui.Research, "launch", AsyncMock()), patch.object(ui.Research, "repaint", AsyncMock()):
+            await ui.Research().handle(self.event(key), ops, AsyncMock(return_value=NS(accepted=True)))
+        saved = ops.state.set.await_args.args[1]["design"]
+        self.assertNotIn("adjust", saved)
+        self.assertEqual({k: v for k, v in saved.items()}, {k: v for k, v in before["design"].items() if k != "adjust"})
+        self.assertEqual(_nodes(ui.checkpoint(saved), "Input"), [])
+        self.assertIn("需要调整", [b.props["value"] for b in _nodes(ui.checkpoint(saved), "Button")])
 
     async def test_card_input_ignores_a_sentence_that_is_not_an_edit(self):
         self.plan.update(kind="program", adjust=True, rounds=3, local=False)
