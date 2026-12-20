@@ -5,7 +5,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from package.plugins.research import experiment, extension as ui, recovery
@@ -241,7 +241,6 @@ class Interactions(unittest.IsolatedAsyncioTestCase):
         host.repaint.assert_not_awaited()
 
     async def test_manifest_does_not_invoke_a_chat_model(self):
-        from unittest.mock import patch
         host = ui.Research()
         snap = NS(exists=True, version=1, value=self.state)
         ops = NS(session_context=NS(session_id="test", metadata={}),
@@ -263,3 +262,100 @@ class Interactions(unittest.IsolatedAsyncioTestCase):
         self.assertIn("确认后试跑基线", output.answer)
         self.assertIn("Test objective", output.answer)
         self.assertFalse(output.tool_uses)
+
+
+def _nodes(node, component):
+    """Every node of one component type below ``node``, in document order."""
+    found = [node] if node.component == component else []
+    for child in node.children:
+        found.extend(_nodes(child, component))
+    return found
+
+
+class CardEditInput(unittest.IsolatedAsyncioTestCase):
+    """The confirm card lists answered steps and takes the edit in its own box."""
+
+    def setUp(self):
+        self.state = dict(mode="evolve", page="evolve", active=0,
+                          branches=[dict(name="Q", notes=[])])
+        self.plan = experiment.create(self.state, "改写这段文案")
+        self.plan.update(request="original", auto=False, local=True,
+                         seed="原文内容", rubric="依据任务约束与清晰度盲评。")
+        assert self.plan["kind"] == "text"
+
+    async def at_step_two(self):
+        await experiment.forward(self.plan, None)
+        self.assertEqual((self.plan["step"], self.plan["status"]), (2, "design"))
+        self.assertEqual(self.plan["history"], [experiment.describe(dict(self.plan, step=1))])
+
+    def event(self, key, value=None, slot=None):
+        return NS(event_input=NS(
+            target=ui.RenderTarget("test", slot or ui.AFTER, ui.PKG, "original"),
+            payload=dict(action_id=key) if value is None else dict(action_id=key, data=dict(value=value)),
+        ))
+
+    def ops(self):
+        snap = NS(exists=True, version=1, value=self.state)
+        return NS(session_context=NS(session_id="test", metadata={}),
+                  state=NS(get=AsyncMock(return_value=snap), set=AsyncMock()),
+                  ui=NS(render=AsyncMock()))
+
+    async def test_card_input_lists_answered_steps_without_auto(self):
+        await self.at_step_two()
+        card = ui.checkpoint(self.plan)
+        first = experiment.describe(dict(self.plan, step=1))
+        self.assertIn("1 " + first, " ".join(n.props.get("value", "") for n in _nodes(card, "Text")))
+        self.plan["history"] = []
+        self.assertNotIn("1 " + first, " ".join(
+            n.props.get("value", "") for n in _nodes(ui.checkpoint(self.plan), "Text")))
+
+    async def test_card_input_shows_the_box_only_after_adjust(self):
+        await self.at_step_two()
+        token = ui.checkpoint_token(self.plan)
+        self.assertEqual(_nodes(ui.checkpoint(self.plan), "Input"), [])
+        self.plan["adjust"] = True
+        boxes = _nodes(ui.checkpoint(self.plan), "Input")
+        self.assertEqual([b.events["ui.press_enter"]["id"] for b in boxes], ["ed_adjust_" + token])
+        self.assertEqual(boxes[0].events["ui.press_enter"]["args"], {})
+        self.assertIn("回车", " ".join(n.props.get("value", "") for n in _nodes(ui.checkpoint(self.plan), "Text")))
+
+    async def test_card_input_applies_an_edit_and_closes_the_box(self):
+        self.plan.update(kind="program", adjust=True, rounds=3, local=False)
+        self.plan["step"] = 3
+        before = copy.deepcopy(self.plan)
+        key = "ed_adjust_" + ui.checkpoint_token(self.plan)
+        ops = self.ops()
+        with patch.object(ui.Research, "launch", AsyncMock()) as launch, \
+                patch.object(ui.Research, "repaint", AsyncMock()) as repaint:
+            await ui.Research().handle(self.event(key, "  改成 8 次扩展  "),
+                                       ops, AsyncMock(return_value=NS(accepted=True)))
+        # handle() works on the copy it read from the host, so check what it wrote back.
+        saved = ops.state.set.await_args.args[1]["design"]
+        self.assertEqual(saved["rounds"], 8)
+        self.assertNotIn("adjust", saved)
+        self.assertEqual((saved["status"], saved["step"]), ("design", 3))
+        self.assertEqual(launch.await_args.args[1]["id"], before["id"])
+        self.assertEqual(repaint.await_args.args[1]["id"], before["id"])
+        self.assertEqual({k: v for k, v in saved.items() if k != "rounds"},
+                         {k: v for k, v in before.items() if k != "rounds" and k != "adjust"})
+
+    async def test_card_input_ignores_a_sentence_that_is_not_an_edit(self):
+        self.plan.update(kind="program", adjust=True, rounds=3, local=False)
+        self.plan["step"] = 3
+        before = copy.deepcopy(self.state)
+        key = "ed_adjust_" + ui.checkpoint_token(self.plan)
+        for value in ("求解 10 轮比赛", "", None, 8):
+            ops = self.ops()
+            await ui.Research().handle(self.event(key, value), ops, AsyncMock(return_value=NS(accepted=True)))
+            ops.state.set.assert_not_awaited()
+            self.assertEqual(self.state, before)
+        # A stale card from a replaced design is refused by its token.
+        await ui.Research().handle(self.event("ed_adjust_" + "0" * 8, "改成 8 次扩展"),
+                                   self.ops(), AsyncMock(return_value=NS(accepted=True)))
+        self.assertEqual(self.state, before)
+        # The box only belongs to a design that is still being confirmed.
+        self.plan["status"] = "running"
+        running = copy.deepcopy(self.state)
+        await ui.Research().handle(self.event(key, "改成 8 次扩展"),
+                                   self.ops(), AsyncMock(return_value=NS(accepted=True)))
+        self.assertEqual(self.state, running)

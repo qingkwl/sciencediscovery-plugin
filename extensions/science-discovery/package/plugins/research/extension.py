@@ -3028,7 +3028,9 @@ def checkpoint(d):
         blocks.insert(1, muted("已恢复原实验。之前的确认和试跑结果未沿用，请从第 1 步重新核对。"))
     if d.get("draft") or (d.get("datasetSeed") or d.get("gateSeed")):
         blocks.append(action("核对基线代码" if (d.get("datasetSeed") or d.get("gateSeed")) else "核对基线和评估器", "draft_" + d["id"], openPanel="reader", icon="file-text"))
-    if d.get("auto") and d["history"]:
+    # Every confirmed step is listed, not only under auto: a reader who pressed
+    # through three checkpoints should see which ones they already answered.
+    if d.get("history"):
         blocks.insert(
             1, muted("　·　".join(f"{i + 1} {x}" for i, x in enumerate(d["history"])))
         )
@@ -3055,13 +3057,21 @@ def checkpoint(d):
             actions[1] = action("恢复标准预算" if d.get("extended") else "提高预算",
                                 "ed_budget_" + token, type="text")
         if d.get("adjust"):
+            # The note stays where the step is: a change typed here goes through
+            # the same edit path as the same sentence sent from the composer.
+            blocks.append(
+                entry(
+                    "ed_adjust_" + token,
+                    "描述要调整的内容，例如：改成 8 次扩展",
+                )
+            )
             blocks.append(
                 muted(
-                    "在主对话回复「改成 8 次扩展」「改用 OpenEvolve」「基线：zlib 4」「样本：data.txt」「本地搜索」或「任务：新目标」。"
+                    "在上方输入框填写后回车，或在主对话回复「改成 8 次扩展」「改用 OpenEvolve」「基线：zlib 4」「样本：data.txt」「本地搜索」或「任务：新目标」。"
                     if d["kind"] == "codec"
-                    else "在主对话回复「改用 OpenEvolve」，或修改文件后重新发送实验清单。"
+                    else "在上方输入框填写后回车，或在主对话回复「改用 OpenEvolve」，或修改文件后重新发送实验清单。"
                     if d["kind"] == "program"
-                    else "在主对话回复「基线：原文」「标准：要求」「改成 2 次扩展」。"
+                    else "在上方输入框填写后回车，或在主对话回复「基线：原文」「标准：要求」「改成 2 次扩展」。"
                 )
             )
     elif d["status"] == "running":
@@ -5002,7 +5012,7 @@ class Research:
                 await recovery.put(ops, STATE, state, expected_version=snapshot.version)
                 await self.repaint(ops, d)
                 return receipt
-            if key.startswith(("ed_yes_", "ed_stop_", "ed_edit_", "ed_retry_", "ed_budget_")):
+            if key.startswith(("ed_yes_", "ed_stop_", "ed_edit_", "ed_retry_", "ed_budget_", "ed_adjust_")):
                 d = state.get("design")
                 if (
                     not d
@@ -5030,6 +5040,26 @@ class Research:
                     d["manualCeiling"] = True
                 elif key.startswith("ed_edit_"):
                     d["adjust"] = True
+                elif key.startswith("ed_adjust_"):
+                    # The value typed into the card's own input box takes the
+                    # same edit path as the same sentence sent from the composer.
+                    # A sentence that is not a complete edit leaves the card as is.
+                    value = data.get("data", {}).get("value")
+                    if not isinstance(value, str):
+                        return receipt
+                    value = value.strip()
+                    if not experiment.design_edit(value, d["kind"]):
+                        return receipt
+                    try:
+                        applied = await experiment.message(state, value, [], ops)
+                    except experiment.programs.ExperimentError:
+                        return receipt
+                    if not applied:
+                        return receipt
+                    d = state["design"]
+                    # The folded form of the original card closes once an edit
+                    # is sent, so the box goes away here too.
+                    d.pop("adjust", None)
                 elif d["step"] == 1 and (d.get("dataset") or d.get("testGate")):
                     await self.validate_dataset(ops, state, snapshot)
                     return receipt
