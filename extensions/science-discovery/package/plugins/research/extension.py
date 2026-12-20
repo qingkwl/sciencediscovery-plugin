@@ -1790,6 +1790,12 @@ def view(slot, state, image_url=None, files=None, preview=None):
                     attempts = job["attempts"]
                     caption = f"已尝试 {attempts} / {d['rounds']}"
                     extra.append(muted(f"新候选计分 {count} · 未计分 {max(0, attempts - count)}"))
+                    if dropped := job.get("dropped"):
+                        # Mirrors SD's evolveDroppedNotice: say why the score
+                        # rests on fewer attempts. droppedReasons is raw
+                        # provider text and stays in the detail view.
+                        lost = f"有 {dropped} 个扩展因服务端 422 丢弃"
+                        extra.append(muted(lost + ("，本次评分只基于更少的尝试。" if job.get("winner") else "。")))
                     if status == "done" and (reason := experiment.target_note(job)):
                         extra.append(muted(reason))
                     notes = list(experiment.import_notes(job))

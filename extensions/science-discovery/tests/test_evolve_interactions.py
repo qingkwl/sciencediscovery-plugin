@@ -91,6 +91,26 @@ class Interactions(unittest.IsolatedAsyncioTestCase):
         self.state["mode"] = "off"
         self.assertNotIn("查看结果", str(ui.composer_controls(self.state)))
 
+    def test_dropped_expansions_are_explained_on_the_card(self):
+        # SD's evolveDroppedNotice: a score that rests on fewer attempts says
+        # why. The engine already counts 422 refusals; the card must show it.
+        self.plan.update(kind="program", status="done", step=4, auto=True, rounds=8, ix=0)
+        nodes = [dict(index=0, score=.9), dict(index=1, score=1.)]
+        job = dict(attempts=6, winner=1, nodes=nodes, stop="")
+        self.plan["job"] = job
+        without = str(ui.view(ui.PANEL, self.state))
+        self.assertNotIn("因服务端 422 丢弃", without)
+
+        job["dropped"] = 2
+        with_drop = str(ui.view(ui.PANEL, self.state))
+        self.assertIn("有 2 个扩展因服务端 422 丢弃，本次评分只基于更少的尝试。", with_drop)
+
+        # No recorded winner: say only that expansions were lost, never refer
+        # to a score. Mirrors droppedExpansionsFailed.
+        job["winner"] = None
+        self.assertIn("有 2 个扩展因服务端 422 丢弃。", str(ui.view(ui.PANEL, self.state)))
+        self.assertNotIn("本次评分只基于更少的尝试", str(ui.view(ui.PANEL, self.state)))
+
     def test_exit_keeps_draft_but_hides_live_confirmation(self):
         self.plan.update(step=1, status="design", auto=False)
         self.plan.pop("error")

@@ -939,6 +939,10 @@ def run(d, data, generate, publish, cancel):
         **import_rules(d),
         **({"importRejections": [rejected[key] for key in sorted(rejected)]} if rejected else {}),
         **({"oversizedReplies": oversized} if oversized else {}),
+        # Expansions the provider refused (HTTP 422): the slot was paid for and
+        # produced no candidate. Carried so the card can say the score rests on
+        # fewer attempts, instead of only showing "未计分" without a reason.
+        **({"dropped": end["droppedExpansions"]} if end.get("droppedExpansions") else {}),
         **split_rules(d), engineEvents=events,
         **({"unscoredSources": unscored} if unscored else {}),
         searchStatus="budget_exhausted" if exhausted else end["status"],
