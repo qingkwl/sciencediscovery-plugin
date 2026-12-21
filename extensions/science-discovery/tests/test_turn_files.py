@@ -9,11 +9,14 @@ the plugin does not go through), so there is no B4 / B5 case below.
 
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from package.plugins.research import turn_files  # noqa: E402
+
+NS = SimpleNamespace
 
 
 def execution(created=(), modified=()):
@@ -88,8 +91,6 @@ class TurnFilesRowTests(unittest.IsolatedAsyncioTestCase):
     read-only (upstream turn-files-card.test.tsx)."""
 
     async def asyncSetUp(self):
-        from types import SimpleNamespace as NS
-        from unittest.mock import AsyncMock
         from package.plugins.research import extension
         self.extension = extension
         self.host = extension.Research()
@@ -102,14 +103,12 @@ class TurnFilesRowTests(unittest.IsolatedAsyncioTestCase):
 
         self.ops = NS(session_context=NS(session_id="test", metadata={}),
                       state=NS(set=save, get=AsyncMock(return_value=self.snap)),
-                      tool=NS(register=AsyncMock()))
+                      tool=NS(register=AsyncMock()), ui=NS(render=AsyncMock()))
         self.turn = dict(user_query="运行脚本并生成报告", request_id="req", turn="turn",
                          passive=True, ix=0, mode="off")
         self.host.inflight[self.host.sid(self.ops)] = self.turn
 
     async def finish(self, reason="completed"):
-        from types import SimpleNamespace as NS
-        from unittest.mock import AsyncMock
         event = NS(event_input=NS(turn_id="turn", reason=reason, answer="已完成。"))
         with patch.object(self.host, "repaint", AsyncMock()) as repaint:
             await self.host.complete(event, self.ops, AsyncMock(return_value="host"))
@@ -175,18 +174,81 @@ class TurnFilesRowTests(unittest.IsolatedAsyncioTestCase):
         paths = [f["path"] for f in self.snap.value["turn_files"]["req"]]
         self.assertEqual(paths, ["plot.py"])
 
-    async def test_a_stopped_turn_still_names_what_it_wrote(self):
+    async def test_a_stopped_turn_lists_the_workspace_not_only_what_it_wrote(self):
+        # Upstream: a stopped run lists the workspace, so a file an earlier
+        # run wrote is listed next to the one this run got to.
         self.turn["executions"] = [execution(["partial.md"])]
+        self.ops.session = NS(files=AsyncMock(return_value=dict(status="ready", treeData=[
+            dict(kind="file", path="partial.md"), dict(kind="file", path="old.md")])) )
         await self.finish(reason="cancelled")
-        self.assertEqual([f["path"] for f in self.snap.value["turn_files"]["req"]], ["partial.md"])
+        self.assertEqual([f["path"] for f in self.snap.value["turn_files"]["req"]], ["old.md", "partial.md"])
 
     async def test_a_turn_that_wrote_nothing_draws_no_row(self):
-        from types import SimpleNamespace as NS
         state = self.extension.unpack(NS(exists=False))
         state.update(mode="off")
         await self.ops.state.set(None, state, expected_version=self.snap.version)
         await self.finish()
         self.assertNotIn("turn_files", self.snap.value)
+
+    async def test_a_stopped_turn_lists_the_whole_workspace(self):
+        # Upstream AssistantTurn.tsx:512-526: when the reader stopped the run,
+        # the card lists the workspace (not "what this run wrote"), and the
+        # heading says so.
+        self.turn.pop("executions", None)
+        self.ops.session = NS(files=AsyncMock(return_value=dict(status="ready", treeData=[
+            dict(kind="file", path="report.md"), dict(kind="directory", path="src", children=[
+                dict(kind="file", path="src/plot.py")])])))
+        await self.finish(reason="cancelled")
+        texts = self.rows(self.snap.value)
+        self.assertIn("本轮已取消；工作区中有 2 个文件。", texts)
+        self.assertTrue(any("report.md" in t for t in texts) and any("src/plot.py" in t for t in texts), texts)
+
+    async def test_a_listing_that_reached_the_scan_bound_says_at_least(self):
+        # Upstream WORKSPACE_LISTING_BOUND: a listing that hit the bound is a
+        # floor. The host's own bound is 512 tree nodes; the plugin reads the
+        # host's "truncated" flag rather than counting.
+        self.turn.pop("executions", None)
+        self.ops.session = NS(files=AsyncMock(return_value=dict(
+            status="ready", truncated=True, treeData=[dict(kind="file", path="a.txt")])))
+        await self.finish(reason="cancelled")
+        self.assertIn("本轮已取消；工作区中至少有 1 个文件。", self.rows(self.snap.value))
+
+    async def test_a_stopped_turn_offers_publish_and_reports_how_it_went(self):
+        self.turn.pop("executions", None)
+        self.ops.session = NS(
+            files=AsyncMock(return_value=dict(status="ready", treeData=[dict(kind="file", path="report.md")])),
+            read_file=AsyncMock(return_value=dict(status="ready", file=dict(path="report.md", content="正文", mimeType="text/markdown"))))
+        await self.finish(reason="cancelled")
+        state = self.snap.value
+        buttons = [n for n in self.walk(self.extension.reply_view(state, "req"))
+                   if getattr(n, "component", None) == "Button"]
+        self.assertTrue(any((n.props.get("value") or "") == "发布为产物" for n in buttons), buttons)
+        event = NS(event_input=NS(target=NS(session_id="test", slot_id=self.extension.AFTER,
+                                            instance_key="req", package_id=self.extension.PKG),
+                                  payload=dict(action_id="publish_report.md")))
+        await self.host.handle(event, self.ops, AsyncMock(return_value=NS(accepted=True)))
+        state = self.snap.value
+        self.assertEqual(state["turn_files_published"]["req"]["report.md"], "published")
+        v = state["versions"][-1]
+        self.assertEqual((v["file"], v["origin"]), ("report.md", "user_published"))
+        self.assertNotIn("发布为产物", [n.props.get("value") for n in self.walk(self.extension.reply_view(state, "req"))
+                                         if getattr(n, "component", None) == "Button"])
+        self.assertIn("已发布", self.rows(state, "req"))
+
+    async def test_a_file_the_host_cannot_read_fails_to_publish_and_can_be_retried(self):
+        self.turn.pop("executions", None)
+        self.ops.session = NS(
+            files=AsyncMock(return_value=dict(status="ready", treeData=[dict(kind="file", path="big.png")])),
+            read_file=AsyncMock(return_value=dict(status="missing", file=None)))
+        await self.finish(reason="cancelled")
+        event = NS(event_input=NS(target=NS(session_id="test", slot_id=self.extension.AFTER,
+                                            instance_key="req", package_id=self.extension.PKG),
+                                  payload=dict(action_id="publish_big.png")))
+        await self.host.handle(event, self.ops, AsyncMock(return_value=NS(accepted=True)))
+        self.assertEqual(self.snap.value["turn_files_published"]["req"]["big.png"], "failed")
+        buttons = [n.props.get("value") for n in self.walk(self.extension.reply_view(self.snap.value, "req"))
+                   if getattr(n, "component", None) == "Button"]
+        self.assertTrue(buttons and any("重试" in (b or "") for b in buttons), buttons)
 
     def walk(self, tree):
         stack, out = [tree], []
@@ -195,10 +257,6 @@ class TurnFilesRowTests(unittest.IsolatedAsyncioTestCase):
             out.append(node)
             stack.extend(getattr(node, "children", None) or ())
         return out
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 if __name__ == "__main__":

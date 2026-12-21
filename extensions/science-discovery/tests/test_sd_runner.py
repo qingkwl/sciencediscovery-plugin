@@ -131,3 +131,21 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(runner, "request", return_value=dict(ok, createdFiles="report.md")):
             result = runner.dispatch(self.b, "pwd", "operation")
         self.assertEqual(result["createdFiles"], [])
+
+    async def test_another_session_s_run_is_not_recorded_on_this_turn(self):
+        """Upstream turn-files.ts:206-210 leaves a remote host's and a subagent's
+        executions out of the turn's file list: their paths are relative to
+        another workspace, so the row would fail to open or open a same-named
+        file of the session's own. The plugin has no remote runs; a subagent is
+        another session, and run() only records onto the turn in flight for the
+        calling session, so its files never reach the main turn's executions."""
+        self.turn["executions"] = [dict(createdFiles=["main.md"], modifiedFiles=[], success=True)]
+        other = NS(session_context=NS(session_id="web_" + uuid.uuid4().hex, metadata={}),
+                   tool=NS(check=AsyncMock(return_value=NS(decision="allow"))))
+        with patch.object(runner, "capability", return_value=dict(ready=True)), \
+                patch.object(runner, "dispatch") as send:
+            result = await runner.run(self.host, other, self.turn, "pwd", self.b)
+        self.assertEqual(result["error"], "RUNNER_BINDING_INVALID")
+        self.assertFalse(result["executed"])
+        send.assert_not_called()
+        self.assertEqual([f["createdFiles"] for f in self.turn["executions"]], [["main.md"]])
