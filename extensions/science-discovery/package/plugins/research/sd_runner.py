@@ -154,24 +154,34 @@ class Block:
 
 async def run(host, ops, turn, command, b):
     sid = host.sid(ops)
+    from . import runner_failures
+
+    def finish(result):
+        # Keep the model-facing dict unchanged; a RUNNER_* failure also leaves
+        # a structured record on the turn so the reply view can draw the
+        # plugin-side Runner-layer failure card after completion.
+        if isinstance(result, dict) and str(result.get("error", "")).startswith("RUNNER_"):
+            runner_failures.record(turn, result, getattr(b, "runner", None))
+        return result
+
     def live():
         return host.inflight.get(sid) is turn and not turn.get("exited") and binding(sid) == b
 
     if not b or not live():
-        return dict(error="RUNNER_BINDING_INVALID", executed=False)
+        return finish(dict(error="RUNNER_BINDING_INVALID", executed=False))
     targets = re.findall(r"(?i)\brunner\s+[`'\"]?([A-F0-9]{32})\b", turn.get("user_query", ""))
     if any(target.lower() != b.runner.lower() for target in targets):
-        return dict(error="RUNNER_NOT_BOUND", executed=False)
+        return finish(dict(error="RUNNER_NOT_BOUND", executed=False))
     if turn.get("runner_stop") or sid in host.runner_blocks:
-        return dict(error="RUNNER_STOPPED", executed=False, retry=False)
+        return finish(dict(error="RUNNER_STOPPED", executed=False, retry=False))
     try:
         status = await asyncio.to_thread(capability, b)
     except (OSError, ValueError, http.client.HTTPException):
         status = dict(ready=False, reason="connection-or-capability-unavailable")
     if not live():
-        return dict(error="RUNNER_BINDING_CHANGED", executed=False)
+        return finish(dict(error="RUNNER_BINDING_CHANGED", executed=False))
     if not isinstance(status.get("shell"), (dict, type(None))):
-        return dict(error="RUNNER_INVALID_CAPABILITY", executed=False)
+        return finish(dict(error="RUNNER_INVALID_CAPABILITY", executed=False))
     operation = uuid.uuid4().hex
     if status["ready"] and (status.get("shell") or {}).get("available") is not False:
         check = await ops.tool.check("bash", {"command": command})
@@ -187,7 +197,7 @@ async def run(host, ops, turn, command, b):
             # reads the same two lists off each execution record).
             turn.setdefault("executions", []).append(
                 {key: result[key] for key in ("createdFiles", "modifiedFiles", "success")})
-        return result
+        return finish(result)
     turn["runner_stop"] = True
     reason = status.get("reason")
     if not isinstance(reason, str) or not re.fullmatch("[a-z0-9-]{1,80}", reason):
@@ -195,19 +205,19 @@ async def run(host, ops, turn, command, b):
     failed = dict(error="RUNNER_UNAVAILABLE", reason=reason, runnerId=b.runner,
                   executed=False, retry=False)
     if b.policy == "fail":
-        return failed
+        return finish(failed)
     block = Block(b.runner, operation, reason)
     if host.runner_blocks.setdefault(sid, block) is not block:
-        return failed
+        return finish(failed)
     try:
         await host.render_targets(ops, [("conversation.input.below", "mode")])
         limit = time.monotonic() + WAIT_SECONDS
         while not block.cancel.is_set() and time.monotonic() < limit:
             await asyncio.sleep(.2)
             if host.inflight.get(sid) is not turn or turn.get("exited"):
-                return failed
+                return finish(failed)
         action = "cancel" if block.cancel.is_set() else "timeout"
-        return dict(failed, recovery=dict(action=action, operationId=operation, decisionId=block.id))
+        return finish(dict(failed, recovery=dict(action=action, operationId=operation, decisionId=block.id)))
     finally:
         if host.runner_blocks.get(sid) is block:
             host.runner_blocks.pop(sid)

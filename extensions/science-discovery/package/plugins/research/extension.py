@@ -3252,6 +3252,13 @@ def reply_view(state, request_id, entries=None, audits=None):
     entries = entries or {}
     body = reply_main(state, request_id)
     files_card = turn_files_card(state, request_id)
+    from . import runner_failures
+
+    failure_card = runner_failures.view(
+        (state.get("runner_failure_notes") or {}).get(request_id)
+    )
+    if failure_card is not None:
+        body = column(failure_card, body, gap="sm")
     declared = declared_versions(state, request_id)
     if files_card is None and not entries and not declared:
         return body
@@ -6274,6 +6281,16 @@ class Research:
                 return result
             req = data.get("request_id")
             await self.save_turn_files(ops, data, req, event.event_input.reason)
+            failures = data.get("runner_failures")
+            if failures and req and event.event_input.reason == "completed":
+                # Persist the Runner-layer failure records for this reply so
+                # the AFTER view keeps drawing the card on re-renders.
+                snap = await recovery.get(ops, STATE)
+                st = unpack(snap)
+                notes = st.setdefault("runner_failure_notes", {})
+                notes[req] = failures
+                await recovery.put(ops, STATE, st, expected_version=snap.version)
+                await self.render_targets(ops, [(AFTER, req)])
             if event.event_input.reason == "completed" and req and not data.get("local_reply"):
                 paths = data.get("delivered", []) + output_files.references(
                     event.event_input.answer
