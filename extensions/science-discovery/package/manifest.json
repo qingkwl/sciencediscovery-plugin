@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1, "package_type": "extension", "is_bundle": true,
-  "package": {"id": "science.discovery.native", "version": "0.9.244"},
+  "package": {"id": "science.discovery.native", "version": "0.9.245"},
   "display": {
     "name": {"zh": "ScienceDiscovery 科研模式", "en": "ScienceDiscovery"},
     "description": {"zh":"在当前会话选择科研任务，整理证据和研究分支，限制工具执行。","en":"Research workflows, notebook and tool restrictions in the current conversation."}
