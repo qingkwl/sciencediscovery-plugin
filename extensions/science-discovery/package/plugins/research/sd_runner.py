@@ -106,6 +106,12 @@ def capability(b):
     return result
 
 
+def path_list(value):
+    """A file list as the runner reports it: a list of relative paths. Anything else
+    (missing key, wrong type) reads as "nothing reported", never as a crash."""
+    return [p for p in value if isinstance(p, str)] if isinstance(value, list) else []
+
+
 def dispatch(b, command, operation):
     epoch = dict(id=uuid.uuid4().hex, sessionId=b.session, createdAt=datetime.now(timezone.utc).isoformat(),
                  reason="Desktop session tool permission", executeGrantScope="once",
@@ -120,10 +126,15 @@ def dispatch(b, command, operation):
                 or result.get("kernelMode") != "ephemeral" or not isinstance(result.get("stdout"), str)
                 or not isinstance(result.get("stderr"), str)):
             raise ValueError("incomplete execution")
+        # The runner diffs a workspace snapshot taken before and after the shell
+        # (upstream shell-session-manager.ts:504-509); these two lists are what the
+        # turn-files row under the reply is built from.
         return dict(runnerId=b.runner, operationId=operation, success=result["exitCode"] == 0,
                     exitCode=result["exitCode"], stdout=result["stdout"][:32000],
                     stderr=result["stderr"][:32000], sandbox=result["sandbox"],
-                    networkPolicy=result["networkPolicy"])
+                    networkPolicy=result["networkPolicy"],
+                    createdFiles=path_list(result.get("createdFiles")),
+                    modifiedFiles=path_list(result.get("modifiedFiles")))
     except (OSError, ValueError, http.client.HTTPException):
         return dict(error="RUNNER_RESULT_UNKNOWN", operationId=operation, retry=False)
 
@@ -170,6 +181,12 @@ async def run(host, ops, turn, command, b):
         result = await asyncio.to_thread(dispatch, b, command, operation)
         if result.get("error"):
             turn["runner_stop"] = True
+        else:
+            # Keep what this execution wrote on the turn, so the row under the
+            # reply can list it when the turn ends (upstream turn-files.ts
+            # reads the same two lists off each execution record).
+            turn.setdefault("executions", []).append(
+                {key: result[key] for key in ("createdFiles", "modifiedFiles", "success")})
         return result
     turn["runner_stop"] = True
     reason = status.get("reason")

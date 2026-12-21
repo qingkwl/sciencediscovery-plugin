@@ -108,3 +108,26 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(payload["permissionEpoch"]["mounts"], [dict(source="workspace", mode="read-write")])
             self.assertEqual(payload["permissionEpoch"]["networkPolicy"], "none")
             self.assertNotIn("workspaceExternalRoot", payload)
+
+    def test_dispatch_keeps_files_the_runner_says_it_wrote(self):
+        """The runner snapshots the workspace before and after the shell and names
+        the files it created or modified (upstream shell-session-manager.ts:504-509).
+        The plugin used to drop those two fields; they are what the turn-files
+        list under the reply is built from."""
+        ok = dict(executionId="operation", exitCode=0, stdout="", stderr="", sandbox="bubblewrap",
+                  networkPolicy="none", kernelMode="ephemeral")
+        written = dict(ok, createdFiles=["report.md", "src/plot.py"],
+                       modifiedFiles=["data.csv"])
+        with patch.object(runner, "request", return_value=written):
+            result = runner.dispatch(self.b, "python plot.py", "operation")
+        self.assertEqual(result["createdFiles"], ["report.md", "src/plot.py"])
+        self.assertEqual(result["modifiedFiles"], ["data.csv"])
+        # A runner that does not report them (older runner) still yields the two keys.
+        with patch.object(runner, "request", return_value=ok):
+            result = runner.dispatch(self.b, "pwd", "operation")
+        self.assertEqual(result["createdFiles"], [])
+        self.assertEqual(result["modifiedFiles"], [])
+        # Only lists of strings are kept; anything else is read as "nothing reported".
+        with patch.object(runner, "request", return_value=dict(ok, createdFiles="report.md")):
+            result = runner.dispatch(self.b, "pwd", "operation")
+        self.assertEqual(result["createdFiles"], [])

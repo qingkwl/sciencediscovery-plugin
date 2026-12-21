@@ -3136,11 +3136,49 @@ def audit_card(v, result):
                 muted("仅检查格式与来源关联。未核验论点，也未复算。"))
 
 
+TURN_FILE_KINDS = {"figure": "图片", "dataset": "数据", "json": "JSON", "markdown": "文档",
+                   "html": "网页", "script": "脚本", "other": "文件"}
+TURN_FILE_FOLD = 4
+
+
+def turn_files_card(state, request_id):
+    """The files the turn's shell executions wrote, as the row under the reply
+    (upstream turn-files-card.tsx): one row for a single file, a heading with
+    the count and one row each for several, folded after four rows. It comes
+    before the turn's artifact cards, and leaves out the files those cards
+    already show. Nothing is drawn when the turn wrote no file."""
+    files = (state.get("turn_files") or {}).get(request_id)
+    if not files:
+        return None
+    kind_name = lambda f: TURN_FILE_KINDS.get(f["kind"], "文件")
+    change_name = {"created": "新增", "modified": "修改"}
+    if len(files) == 1:
+        f = files[0]
+        return row(text(f"已编辑 {f['path']}", strong=True), tag(kind_name(f), color="default"),
+                   muted(change_name[f["change"]]), action("打开", "turn_file_" + f["path"], type="text",
+                                                           openPanel="reader", icon="file-text"),
+                   wrap=True)
+    created = sum(1 for f in files if f["change"] == "created")
+    modified = len(files) - created
+    heading = text(f"已编辑 {len(files)} 个文件 · 新增 {created} · 修改 {modified}", strong=True)
+    shown = files if request_id in (state.get("turn_files_expanded") or []) else files[:TURN_FILE_FOLD]
+    rows = [row(text(f["path"]), tag(kind_name(f), color="default"), muted(change_name[f["change"]]),
+                action("打开", "turn_file_" + f["path"], type="text", openPanel="reader", icon="file-text"),
+                wrap=True) for f in shown]
+    hidden = len(files) - len(shown)
+    if hidden > 0:
+        rows.append(row(action(f"展开其余 {hidden} 个", "turn_files_more", type="link")))
+    elif len(files) > TURN_FILE_FOLD:
+        rows.append(row(action("收起", "turn_files_more", type="link")))
+    return card(column(heading, *rows, gap="sm"))
+
+
 def reply_view(state, request_id, entries=None, audits=None):
     entries = entries or {}
     body = reply_main(state, request_id)
+    files_card = turn_files_card(state, request_id)
     declared = declared_versions(state, request_id)
-    if not entries and not declared:
+    if files_card is None and not entries and not declared:
         return body
     snapshots = [row(action(f"{v['file']} · v{v['id']}", "snapshot_" + str(v["id"]),
                              openPanel="reader", icon="file-text")) for v in declared]
@@ -3168,7 +3206,9 @@ def reply_view(state, request_id, entries=None, audits=None):
         for key, path in entries.items()
         if Path(path).name not in names and path not in published
     ]
-    return column(*snapshots, *rows, body, gap="sm") if snapshots or rows else body
+    # The turn's files come first, then the artifact cards (upstream order).
+    head = (files_card,) if files_card is not None else ()
+    return column(*head, *snapshots, *rows, body, gap="sm") if head or snapshots or rows else body
 
 
 def reply_main(state, request_id):
@@ -4809,6 +4849,28 @@ class Research:
                 await recovery.put(ops, STATE, state, expected_version=snapshot.version)
                 await ops.ui.render(UiRenderInput(RenderTarget(sid[1], PANEL, PKG, "reader")))
                 return receipt
+            if key == "turn_files_more" or key.startswith("turn_file_"):
+                target = event.event_input.target
+                listed = (state.get("turn_files") or {}).get(target.instance_key)
+                if target.slot_id != AFTER or not listed:
+                    return receipt
+                if key == "turn_files_more":
+                    expanded = state.setdefault("turn_files_expanded", [])
+                    if target.instance_key in expanded:
+                        expanded.remove(target.instance_key)
+                    else:
+                        expanded.append(target.instance_key)
+                    await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                    await ops.ui.render(
+                        UiRenderInput(RenderTarget(sid[1], AFTER, PKG, target.instance_key)))
+                    return receipt
+                path = key[len("turn_file_"):]
+                if path not in {f["path"] for f in listed}:
+                    return receipt
+                state["reader"] = {"output": path}
+                await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                await ops.ui.render(UiRenderInput(RenderTarget(sid[1], PANEL, PKG, "reader")))
+                return receipt
             if key.startswith("out_"):
                 target = event.event_input.target
                 entries = state.get("outputs", {}).get(target.instance_key, {})
@@ -5978,6 +6040,29 @@ class Research:
             )
         return await next_handler(event)
 
+    async def save_turn_files(self, ops, turn, request_id):
+        """When a turn ends, work out the files its shell executions wrote and
+        keep them with the session, so the row under the reply can be drawn now
+        and again after a reload (upstream reads them off the execution
+        records). A stopped turn keeps what it wrote too."""
+        from . import turn_files
+
+        if not request_id or not turn.get("executions"):
+            return
+        declared = {turn_files.normalize(p) for p in turn.get("delivered", [])}
+        declared.discard(None)
+        files = turn_files.turn_files(turn["executions"], declared)
+        if not files:
+            return
+        snap = await recovery.get(ops, STATE)
+        state = unpack(snap)
+        state.setdefault("turn_files", {})[request_id] = files
+        try:
+            await recovery.put(ops, STATE, state, expected_version=snap.version)
+        except Exception:
+            return
+        await self.repaint(ops, dict(request=request_id))
+
     async def complete(self, event, ops, next_handler):
         result = await next_handler(event)
         sid = self.sid(ops)
@@ -5992,6 +6077,7 @@ class Research:
             ):
                 return result
             req = data.get("request_id")
+            await self.save_turn_files(ops, data, req)
             if event.event_input.reason == "completed" and req and not data.get("local_reply"):
                 paths = data.get("delivered", []) + output_files.references(
                     event.event_input.answer
