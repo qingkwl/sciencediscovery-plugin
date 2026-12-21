@@ -669,6 +669,7 @@ async def invoke(host, ops, name, args):
         return report_refs.material(turn)
     snap = await recovery.get(ops, STATE)
     s = unpack(snap)
+    await host.attach_defaults(ops, s)
     d = s.get("design")
     if name == "search_literature":
         return await literature(ops, turn, s, args)

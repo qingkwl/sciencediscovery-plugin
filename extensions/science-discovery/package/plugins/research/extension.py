@@ -183,6 +183,48 @@ def graph_setting(ops):
     return StateRef(PKG, key, scope="application")
 
 
+def defaults_setting(ops):
+    """Global research defaults for this account, outside any saved study."""
+    meta = ops.session_context.metadata
+    identity = [meta.get("user_id", ""), meta.get("team_name") or ""]
+    key = "study_defaults_" + lab.digest(json.dumps(identity))[:40]
+    return StateRef(PKG, key, scope="application")
+
+
+def default_values(saved):
+    """Normalize a stored defaults payload into a clean {field: value} dict."""
+    if not isinstance(saved, dict):
+        return {}
+    keep = {}
+    for key in ("template", "direction"):
+        if saved.get(key) in ("通用科学假设", "水处理材料") and key == "template":
+            keep["template"] = saved[key]
+        if saved.get(key) in ("maximize", "minimize") and key == "direction":
+            keep["direction"] = saved[key]
+    if saved.get("width") in (1, 2, 3):
+        keep["width"] = saved["width"]
+    for key, lo, hi in (("depth", 1, 20), ("budget", 2, 10000)):
+        if isinstance(saved.get(key), int) and not isinstance(saved[key], bool) and lo <= saved[key] <= hi:
+            keep[key] = saved[key]
+    return keep
+
+
+def save_defaults(values):
+    """Validate a partial config and return the stored payload, or None.
+
+    Any key that is present but rejected makes the whole save fail, matching
+    the upstream settings editor's reject-on-invalid behaviour.
+    """
+    if not isinstance(values, dict):
+        return None
+    clean = default_values(values)
+    for key in values:
+        if key in ("template", "direction", "width", "depth", "budget"):
+            if key not in clean:
+                return None
+    return clean
+
+
 def reader_start(state, disabled):
     """An old checkpoint may have content without a selected preview."""
     actions = []
@@ -2207,6 +2249,11 @@ def tree_settings(s):
             ),
             wrap=True,
         ),
+        row(
+            action("保存为全局默认", "it_default_save"),
+            muted("新研究将使用默认参数，进行中的研究不受影响。"),
+            wrap=True,
+        ),
         *([row(
             action("确认参数，发送后运行", "it_arm"),
             muted(f"仅下一条 /idea-tree · 最多 {ideas.effective_settings(c)['maxRounds']} 轮 · 每轮最多 48 次模型请求"),
@@ -4161,6 +4208,21 @@ class Research:
 
     GRAPH_DELAYS = (1, 2, 4, 8)
 
+    async def attach_defaults(self, ops, state):
+        """Mirror the account-level research defaults into this state.
+
+        idea_defaults is an in-memory key: recovery.clean drops it from
+        checkpoints, so restoring a study never imports another profile's
+        settings. Re-read it here so a save made in another session shows
+        up on the next render or action.
+        """
+        if isinstance(state, dict):
+            snap = await recovery.get(ops, defaults_setting(ops))
+            state["idea_defaults"] = default_values(
+                snap.value if snap.exists and isinstance(snap.value, dict) else None
+            )
+        return state
+
     async def open_reader(self, ops, target):
         # Only the opening action owns this session's state and render
         # capabilities. Do not retain ops in a timer after the action exits.
@@ -4261,6 +4323,7 @@ class Research:
                 controls = composer_controls(dict(mode="tree", idea_live=dict(token=token)))
                 return await next_handler(Event(event.event_type, replace(req, root=controls)))
         state = unpack(await recovery.get(ops, STATE))
+        await self.attach_defaults(ops, state)
         if (req.target.slot_id == PANEL and req.target.instance_key != "reader"
                 and state.get("picker") == "carry"):
             msg = await continuity.perform(ops, state, "list")
@@ -5000,6 +5063,24 @@ class Research:
         if key != "open":
             snapshot = await recovery.get(ops, STATE)
             state = unpack(snapshot)
+            await self.attach_defaults(ops, state)
+            if key.startswith("it_default_"):
+                saved = save_defaults(ideas.config(state, None))
+                if saved is not None:
+                    pref = await recovery.get(ops, defaults_setting(ops))
+                    result = await recovery.put(
+                        ops, defaults_setting(ops), saved, expected_version=pref.version
+                    )
+                    if getattr(result, "is_set", True) is False:
+                        state["chat_note"] = "保存默认设置冲突，请重试。"
+                    else:
+                        state["idea_defaults"] = saved
+                        state["chat_note"] = "已保存为全局默认，新研究将使用这些参数。"
+                else:
+                    state["chat_note"] = "默认设置未修改。"
+                await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                await self.chat_refresh(ops, state)
+                return receipt
             if key.startswith(("pvdoc_", "pvdel_")):
                 link = state.get("preview_link")
                 if (event.event_input.target.slot_id != BAR
@@ -5705,6 +5786,7 @@ class Research:
             req, when = self.requests.pop(sid, (None, 0))
             snap = await recovery.get(ops, STATE)
             st = unpack(snap)
+            await self.attach_defaults(ops, st)
             q, skills = composer.message(event.event_input.text)
             tree_config = None
             if st.get("tree_submission"):
@@ -6421,6 +6503,7 @@ class Research:
                         await self.repaint(ops, dict(request=display))
             if data.get("agent_action"):
                 st = unpack(await recovery.get(ops, STATE))
+                await self.attach_defaults(ops, st)
                 if data["agent_action"] == "evolve":
                     d = st.get("design")
                     if d and d.get("request") == req:

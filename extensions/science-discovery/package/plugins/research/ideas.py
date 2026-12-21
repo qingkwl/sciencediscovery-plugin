@@ -10,14 +10,35 @@ from .sciencediscovery_evolve.vendor.idea_tree.templates import (
 )
 
 
-def config(s):
-    return dict(
-        depth=s.get("depth", 11),
-        budget=s.get("budget", 12),
-        direction=s.get("direction", "maximize"),
-        template=s.get("template", "通用科学假设"),
-        width=s.get("width", 3),
-    )
+# 参数六项（对齐原版全局设置页 G1 的字段集）。会话显式值 > 全局默认 > 内置默认。
+PARAM_KEYS = ("depth", "budget", "direction", "template", "width", "maxTokens")
+_BUILTIN = dict(
+    depth=11,
+    budget=12,
+    direction="maximize",
+    template="通用科学假设",
+    width=3,
+    maxTokens=None,
+)
+
+
+DEFAULTS_KEY = "idea_defaults"  # in-memory mirror of the account-level settings
+
+
+def config(s, defaults=...):
+    """Session values override saved global defaults (upstream store.ts resolve).
+
+    The defaults layer normally comes from the in-memory state mirror
+    ``s["idea_defaults"]`` written by attach_defaults at every async entry.
+    Tests may pass an explicit dict; passing None disables the mirror.
+    """
+    if defaults is ...:
+        defaults = s.get(DEFAULTS_KEY) if isinstance(s, dict) else None
+    values = dict(_BUILTIN)
+    if isinstance(defaults, dict):
+        values.update({k: defaults[k] for k in PARAM_KEYS if k in defaults})
+    values.update({k: s[k] for k in PARAM_KEYS if k in s})
+    return dict(values)
 
 
 def plan(s):
