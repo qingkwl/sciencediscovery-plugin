@@ -862,6 +862,47 @@ def version_changes(state, base, selected):
     return result
 
 
+def run_diff_view(report, content=None):
+    """The reader's run-file comparison for a file the turn created (upstream
+    FileDiffView's created case: no earlier side, one column, every line an
+    addition). A binary or oversized answer shows its sentence instead, as the
+    four upstream degradation answers do; a created file with zero line change
+    says so (upstream "says no line changed when the counts are zero").
+
+    The counts come from the report (computed once when the action opened the
+    diff); ``content`` is the file's text, also kept by the action — the
+    reader cannot re-read the workspace inside a render.
+    """
+    from . import run_file_diff
+
+    heading = [text(report["path"], code=True), tag("本轮新增", "success")]
+    if report["kind"] in ("binary", "oversized", "unavailable"):
+        return Node("Panel", {"title": "运行文件对比", "icon": "file-text"}, (
+            column(row(*heading, wrap=True),
+                   muted(run_file_diff.reason(report["kind"], report["path"])),
+                   padding="md"),
+        ))
+    header = [text(report["path"], strong=True), tag("本轮新增", "default"),
+              tag(f"+ {report['added']} 行", "success"), tag(f"− {report['deleted']} 行", "error")]
+    if not report["added"] and not report["deleted"]:
+        return Node("Panel", {"title": "运行文件对比", "icon": "file-text"}, (
+            column(row(*header, wrap=True), muted("没有行变动。"), padding="md"),
+        ))
+    lines = []
+    previous = None
+    for kind, old, new, line in run_file_diff.rows("", content or ""):
+        if previous and new is not None and new > previous + 1:
+            lines.append(muted("···"))
+        previous = new
+        number = tag("+ " + str(new or old), "success")
+        value = re.sub(r"^ +| {2,}", lambda m: "\u00a0" * len(m[0]), line.expandtabs(4)) if line else "空行"
+        lines.append(row(number, text(value, size="small")))
+    return Node("Panel", {"title": "运行文件对比", "icon": "file-text"}, (
+        column(row(*header, wrap=True), card(column(*lines, gap="sm")), padding="md"),
+    ))
+
+
+
 def view(slot, state, image_url=None, files=None, preview=None):
     mode = state["mode"]
     active = mode != "off"
@@ -3183,14 +3224,19 @@ def turn_files_card(state, request_id):
     change_name = {"created": "新增", "modified": "修改"}
     if len(files) == 1:
         f = files[0]
+        extra = [action("对比", "turn_diff_" + f["path"], type="text", openPanel="reader", icon="git-compare")
+                 ] if f["change"] == "created" else []
         return row(text(f"已编辑 {f['path']}", strong=True), tag(kind_name(f), color="default"),
-                   muted(change_name[f["change"]]), action("打开", "turn_file_" + f["path"], type="text",
+                   muted(change_name[f["change"]]), *extra,
+                   action("打开", "turn_file_" + f["path"], type="text",
                                                            openPanel="reader", icon="file-text"),
                    wrap=True)
     created = sum(1 for f in files if f["change"] == "created")
     modified = len(files) - created
     heading = text(f"已编辑 {len(files)} 个文件 · 新增 {created} · 修改 {modified}", strong=True)
     rows = [row(text(f["path"]), tag(kind_name(f), color="default"), muted(change_name[f["change"]]),
+                *([action("对比", "turn_diff_" + f["path"], type="text", openPanel="reader", icon="git-compare")]
+                  if f["change"] == "created" else []),
                 action("打开", "turn_file_" + f["path"], type="text", openPanel="reader", icon="file-text"),
                 wrap=True) for f in files]
     shown = rows if request_id in (state.get("turn_files_expanded") or []) else rows[:TURN_FILE_FOLD]
@@ -4143,6 +4189,9 @@ class Research:
                     ref = {"structure": ref}
                 elif Path(ref).suffix.lower() in output_files.DOCS:
                     ref = {"output": ref}
+            if isinstance(ref, dict) and ref.get("diff"):
+                body = run_diff_view(ref["diff"], ref.get("text"))
+                return await next_handler(Event(event.event_type, replace(req, root=body)))
             if ref == {"unavailable": True}:
                 return await next_handler(
                     Event(event.event_type, replace(req, root=Node(
@@ -4912,7 +4961,7 @@ class Research:
                 await ops.ui.render(
                     UiRenderInput(RenderTarget(sid[1], AFTER, PKG, target.instance_key)))
                 return receipt
-            if key == "turn_files_more" or key.startswith("turn_file_"):
+            if key == "turn_files_more" or key.startswith("turn_file_") or key.startswith("turn_diff_"):
                 target = event.event_input.target
                 listed = (state.get("turn_files") or {}).get(target.instance_key)
                 if target.slot_id != AFTER or not listed:
@@ -4926,6 +4975,31 @@ class Research:
                     await recovery.put(ops, STATE, state, expected_version=snapshot.version)
                     await ops.ui.render(
                         UiRenderInput(RenderTarget(sid[1], AFTER, PKG, target.instance_key)))
+                    return receipt
+                if key.startswith("turn_diff_"):
+                    path = key[len("turn_diff_"):]
+                    entry = next((f for f in listed if f["path"] == path and f["change"] == "created"), None)
+                    if entry is None:
+                        return receipt
+                    from . import run_file_diff
+
+                    try:
+                        reply = await ops.session.read_file(path=path)
+                        content = ((reply.get("file") or {}).get("content")
+                                   if isinstance(reply, dict) else None)
+                        if not isinstance(content, str):
+                            content = None
+                    except (RuntimeError, ValueError, AttributeError, KeyError):
+                        content = None
+                    if content is None:
+                        report = dict(path=path, kind="unavailable", added=0, deleted=0, created=True)
+                        text = ""
+                    else:
+                        report = run_file_diff.created_report(path, content)
+                        text = content if report["kind"] == "created" else ""
+                    state["reader"] = {"diff": report, "text": text}
+                    await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                    await ops.ui.render(UiRenderInput(RenderTarget(sid[1], PANEL, PKG, "reader")))
                     return receipt
                 path = key[len("turn_file_"):]
                 if path not in {f["path"] for f in listed}:
