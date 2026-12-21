@@ -931,6 +931,7 @@ def view(slot, state, image_url=None, files=None, preview=None):
         )
     page = state.get("page", "tree")
     versions = state.get("versions", [])
+    from . import workspace_panel as wp
     nav = row(
         *(
             action(
@@ -969,6 +970,36 @@ def view(slot, state, image_url=None, files=None, preview=None):
         gap="sm",
         justify="start",
     )
+    # A1：notebook 顶部分组页签（任务 / 产物 / 工作区）；任务组只在有运行记录时出现。
+    current = wp.current_group(state)
+    if wp.group_tabs(state):
+        nav = column(
+            row(
+                *(
+                    action(
+                        label,
+                        "group_" + key,
+                        icon={
+                            "task": "list-todo",
+                            "artifacts": "file-text",
+                            "files": "folder",
+                        }[key],
+                        size="small",
+                        **(
+                            {"color": "blue", "variant": "filled"}
+                            if current == key
+                            else {"type": "text"}
+                        ),
+                    )
+                    for key, label, _default in wp.group_tabs(state)
+                ),
+                wrap=True,
+                gap="sm",
+                justify="start",
+            ),
+            nav,
+            gap="sm",
+        )
 
     def panel(*items):
         if state.get("picker") == "carry":
@@ -1219,15 +1250,38 @@ def view(slot, state, image_url=None, files=None, preview=None):
                 "项目文件", action("刷新", "refresh", type="text", icon="refresh-cw")
             ),
         ]
+        # C3：文件树搜索框（对齐原版 PanelSearch 恒画在列表标题下方）。
+        if files is not None:
+            elements.append(
+                Node(
+                    "Input",
+                    {
+                        "placeholder": "搜索文件",
+                        "allowClear": True,
+                        "value": state.get("file_query", ""),
+                        "maxLength": 120,
+                    },
+                    events={"ui.change": {"id": "file_search", "args": {}}},
+                )
+            )
+        from . import workspace_panel as wp
+        tree_matched = True
         if files and files.get("treeData"):
+            shown, tree_matched = wp.annotate_tree(
+                files["treeData"], state.get("file_query")
+            )
+        if files and files.get("treeData") and tree_matched:
             elements.append(
                 Node(
                     "FileTree",
                     {
-                        "treeData": files["treeData"],
+                        "treeData": shown,
                         "ariaLabel": "项目文件",
                         "selectedKey": state.get("file"),
-                        "expandedKeys": state.get("expanded", []),
+                        # C5：顶层目录默认展开。
+                        "expandedKeys": wp.default_expanded(
+                            files["treeData"], state.get("expanded", [])
+                        ),
                     },
                     events={
                         "ui.select": {"id": "file", "args": {}},
@@ -1235,6 +1289,9 @@ def view(slot, state, image_url=None, files=None, preview=None):
                     },
                 )
             )
+        elif files and files.get("treeData") and not tree_matched:
+            # C3：搜索无匹配——与空工作区不同的回答（对齐原版 searchEmpty）。
+            elements.append(msg("没有匹配的内容。"))
         else:
             elements.append(
                 msg("当前会话没有可预览的项目文件。请先在宿主选择项目目录。")
@@ -1344,13 +1401,40 @@ def view(slot, state, image_url=None, files=None, preview=None):
             if len(name) > 52:
                 name = name[:51].rstrip() + "…"
             return f"v{x['id']}　{name}　{x['time'][5:16].replace('T', ' ')} UTC"
+        # B4：产物搜索（对齐原版 searchArtifacts「搜索产物」）；B3：同名产物行尾加所在文件夹。
+        from . import workspace_panel as wp
+        query = (state.get("artifact_query") or "").strip().lower()
+        shown_versions = wp.filter_versions(versions, state.get("artifact_query"))
+        hints = wp.version_folder_hint(versions)
+        artifact_search_box = Node(
+            "Input",
+            {
+                "placeholder": "搜索产物",
+                "allowClear": True,
+                "value": state.get("artifact_query", ""),
+                "maxLength": 120,
+            },
+            events={"ui.change": {"id": "artifact_search", "args": {}}},
+        )
+        if query and not shown_versions:
+            return panel(
+                section("成果版本", export),
+                control,
+                artifact_search_box,
+                msg("没有匹配的内容。"),
+            )
         picker = menu(
             "version",
             "选择版本",
-            [(str(x["id"]), title(x)) for x in reversed(versions)],
+            [(
+                str(x["id"]),
+                title(x) + f"　{hints[x['id']]}" if x["id"] in hints else title(x),
+            ) for x in reversed(shown_versions)],
             text(title(v), strong=True),
             "bottomLeft",
         )
+        # B4：搜索框常驻在 picker 上方（原版 PanelSearch 在列表标题下方）。
+        picker = column(artifact_search_box, picker, gap="sm")
         mode = state.get("detail", "read")
         if mode == "sources" and not v["sources"]:
             mode = "read"
@@ -3650,6 +3734,29 @@ def update(state, key, value):
         "tools",
     ):
         state["page"] = key.removeprefix("page_")
+    elif key in ("group_task", "group_artifacts", "group_files"):
+        # A1：分组页签切换——page 落在该组的默认页；任务组要求有运行记录。
+        from . import workspace_panel as wp
+        group = key.removeprefix("group_")
+        if group == "task" and not wp.has_runs(state):
+            return False
+        state["group"] = group
+        state["page"] = dict((g, p) for g, _l, p in wp.GROUPS)[group]
+    elif key == "file_search" and isinstance(value, str):
+        # C3：文件树搜索词（Input 的 ui.change 实时回写）。
+        state["file_query"] = value[:120]
+    elif key == "artifact_search" and isinstance(value, str):
+        # B4：产物搜索词。
+        from . import workspace_panel as wp
+        state["artifact_query"] = value[:120]
+        if state.get("page") == "versions":
+            shown = [
+                v["id"] for v in wp.filter_versions(
+                    state.get("versions", []), value
+                )
+            ]
+            if shown and state.get("version") not in shown:
+                state["version"] = shown[-1]
     elif key in ("edit_rename", "edit_seed", "edit_note", "create", "cancel"):
         state["editing"] = "fork" if key == "create" else key.removeprefix("edit_")
     elif key in ("refresh", "expand"):
