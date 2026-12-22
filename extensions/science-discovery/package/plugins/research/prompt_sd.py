@@ -104,6 +104,19 @@ def tree_instructions(state):
     ):
         if type(settings.get(key)) in (int, float) and 0 <= settings[key] <= 1e10:
             clean[key] = settings[key]
+    # Stage prompt overrides come only from the current validated config, never
+    # from a saved research snapshot: a frozen run's settings block may be
+    # tampered with, and this text feeds a privileged host prompt. The engine
+    # re-reads its own frozen copy per phase, so the snapshot copy is redundant.
+    if not current.get("settings"):
+        for src_key, engine_key in (
+            ("designPrompt", "designSystemPrompt"),
+            ("aggregatePrompt", "aggregatorSystemPrompt"),
+            ("propagatePrompt", "propagateInsightSystemPrompt"),
+        ):
+            value = cfg.get(src_key)
+            if isinstance(value, str) and 0 < len(value) <= 1000:
+                clean[engine_key] = value
     return SOURCE["lead"].replace("<SD_SETTINGS>", json.dumps(clean, indent=2))
 
 

@@ -212,6 +212,11 @@ def default_values(saved):
     elif (isinstance(saved.get("maxTokens"), int) and not isinstance(saved["maxTokens"], bool)
           and saved["maxTokens"] >= 1):
         keep["maxTokens"] = saved["maxTokens"]
+    # 三阶段提示词（G6）：非空 str 且 ≤1000 字；None 表示未保存
+    for key in ("designPrompt", "aggregatePrompt", "propagatePrompt"):
+        value = saved.get(key)
+        if isinstance(value, str) and 0 < len(value) <= 1000:
+            keep[key] = value
     return keep
 
 
@@ -227,6 +232,11 @@ def save_defaults(values):
     for key in values:
         if key in ("template", "direction", "width", "depth", "budget"):
             if key not in clean:
+                return None
+        if key in ("designPrompt", "aggregatePrompt", "propagatePrompt"):
+            value = values[key]
+            if value is not None and (not isinstance(value, str)
+                                      or not value or key not in clean):
                 return None
     if "maxTokens" in values and values["maxTokens"] is not None and "maxTokens" not in clean:
         return None
@@ -2270,6 +2280,21 @@ def tree_settings(s):
         row(
             action("保存为全局默认", "it_default_save"),
             muted("新研究将使用默认参数，进行中的研究不受影响。"),
+            wrap=True,
+        ),
+        row(
+            *(
+                [
+                    text(
+                        f"提示词 · {'设计' if k == 'designPrompt' else '汇总' if k == 'aggregatePrompt' else '回传'}："
+                        + (c[k][:40] + "…" if len(c[k]) > 40 else c[k]),
+                        size="small",
+                    )
+                    for k in ideas.PROMPT_KEYS
+                    if c.get(k)
+                ]
+                or [muted("阶段提示词默认。发送「提示词 设计：<要求>」可覆盖单阶段。")]
+            ),
             wrap=True,
         ),
         *([row(

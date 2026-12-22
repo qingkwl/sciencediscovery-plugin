@@ -67,6 +67,38 @@ _PARAM = re.compile(
     r"|(?:最大)?节点(?:数量|数|上限)?[ ：:=为]*(?P<budget>\d{1,5})个?"
     r"|token\s*(?:上限|预算)[ ：:=为]*(?P<maxTokens>\d{1,10}|不设上限|不设|留空)"
 )
+# 「提示词 设计/汇总/回传：<文本>」——G6 三阶段覆盖，「默认」清除该阶段。
+_PROMPT_PREFIX = re.compile(r"提示词(?=$|[\s：:])")
+_PROMPT_STAGE = {
+    "设计": "designPrompt",
+    "汇总": "aggregatePrompt",
+    "回传": "propagatePrompt",
+}
+
+
+def _prompt_param(s, q):
+    prefix = _PROMPT_PREFIX.match(q)
+    if not prefix:
+        return None
+    body = q[prefix.end():].lstrip(" \n\t,，、:：")
+    m = re.fullmatch(r"(设计|汇总|回传)[ ：:=为]*(.*)", body, re.S)
+    if not m:
+        return "参数未修改。可发送「提示词 设计：<要求>」，或「提示词 设计：默认」恢复该阶段默认。"
+    stage, text = m[1], m[2].strip()
+    key = _PROMPT_STAGE[stage]
+    if current(s).get("research") or s.get("idea_live"):
+        return "当前研究已冻结参数。可发送「新课题：研究问题」另建研究。"
+    if text in ("默认", "默认。", "清除"):
+        s.pop(key, None)
+        s["study_nonce"] = s.get("study_nonce", 0) + 1
+        return f"已恢复{stage}阶段默认提示词。其他阶段不受影响。"
+    if not text:
+        return "参数未修改。提示词文本为空，或发送「提示词 设计：默认」恢复默认。"
+    if len(text) > 1000:
+        return f"参数未修改。提示词最多 1000 字（当前 {len(text)} 字）。"
+    s[key] = text
+    s["study_nonce"] = s.get("study_nonce", 0) + 1
+    return f"已设置{stage}阶段提示词，仅覆盖该阶段的系统提示。"
 
 
 def params(s, q):
@@ -289,6 +321,9 @@ def prepare(s, q, skills):
     b = current(s)
     r = b.get("research")
     msg = params(s, q)
+    if msg:
+        return Registration(msg), "local"
+    msg = _prompt_param(s, q)
     if msg:
         return Registration(msg), "local"
     if q in ("不查文献", "跳过检索", "不联网"):

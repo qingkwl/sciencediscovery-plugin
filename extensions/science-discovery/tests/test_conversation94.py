@@ -67,6 +67,9 @@ class Conversation(unittest.IsolatedAsyncioTestCase):
                 direction="minimize",
                 template="通用科学假设",
                 maxTokens=None,
+                designPrompt=None,
+                aggregatePrompt=None,
+                propagatePrompt=None,
             ),
         )
         self.say("研究参数：标准 深度 22")

@@ -10,8 +10,20 @@ from .sciencediscovery_evolve.vendor.idea_tree.templates import (
 )
 
 
-# 参数六项（对齐原版全局设置页 G1 的字段集）。会话显式值 > 全局默认 > 内置默认。
-PARAM_KEYS = ("depth", "budget", "direction", "template", "width", "maxTokens")
+# 参数九项（对齐原版全局设置页 G1 字段集 + G6 三阶段提示词）。会话显式值 > 全局默认 > 内置默认。
+PARAM_KEYS = (
+    "depth",
+    "budget",
+    "direction",
+    "template",
+    "width",
+    "maxTokens",
+    "designPrompt",
+    "aggregatePrompt",
+    "propagatePrompt",
+)
+PROMPT_KEYS = ("designPrompt", "aggregatePrompt", "propagatePrompt")
+PROMPT_LIMIT = 1000  # upstream G6 editor cap; vendor Settings allows 24000
 _BUILTIN = dict(
     depth=11,
     budget=12,
@@ -19,6 +31,9 @@ _BUILTIN = dict(
     template="通用科学假设",
     width=3,
     maxTokens=None,
+    designPrompt=None,
+    aggregatePrompt=None,
+    propagatePrompt=None,
 )
 
 
@@ -159,6 +174,9 @@ def effective_settings(c):
         maxDepth=c["depth"],
         scoreDirection=c["direction"],
         maxTokens=c.get("maxTokens"),
+        designSystemPrompt=c.get("designPrompt"),
+        aggregatorSystemPrompt=c.get("aggregatePrompt"),
+        propagateInsightSystemPrompt=c.get("propagatePrompt"),
     )
     return apply_intensity(opts.model_dump(), level)
 
