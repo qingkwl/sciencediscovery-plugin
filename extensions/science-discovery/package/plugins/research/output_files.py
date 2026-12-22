@@ -2,7 +2,7 @@
 
 from pathlib import Path, PurePosixPath
 import json, re, asyncio, logging
-from . import structures, lab, programs
+from . import structures, lab, programs, preview_kind
 
 DOCS = {
     ".csv",
@@ -46,10 +46,24 @@ def paths(call):
     return []
 
 
-def relative(path, base):
+BINARY_PREVIEW_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".avif",
+    ".ico", ".tif", ".tiff", ".pdf", ".xlsx",
+)
+
+
+def previewable(name):
+    """A viewer-only path: the text documents, structures and binary kinds."""
+    return supported(name) or (
+        isinstance(name, str)
+        and Path(name).suffix.lower() in BINARY_PREVIEW_SUFFIXES
+    )
+
+
+def relative(path, base, *, kinds=supported):
     if (
         not base
-        or not supported(path)
+        or not kinds(path)
         or len(path) > 512
         or any(ord(x) < 32 for x in path)
     ):
@@ -411,6 +425,40 @@ async def large_document(ops, path, sid, expected_root):
     return item if ops.session_context.session_id == sid else None
 
 
+# A binary reader payload (data URL) costs ~4/3 of its bytes; keep the same
+# cap the reader's local open allows.
+MAX_BINARY_BYTES = 4_000_000
+
+
+async def _binary_document(ops, candidate, reply, limit=MAX_BINARY_BYTES):
+    """Read a picture/PDF/workbook as bytes via the verified snapshot channel.
+
+    The text channel (workspace_bytes) rejects non-UTF-8 by design; a binary
+    document goes through the same signed downloadUrl the host serves, keeping
+    the token/session/size/digest checks, and ships as a data URL.
+    """
+    from base64 import b64encode
+
+    file = reply.get("file") or {}
+    size = file.get("size")
+    if isinstance(size, int) and size > limit:
+        raise programs.ExperimentError(
+            f"文件太大放不下（上限 {limit // (1024 * 1024)} MB），请下载后查看。"
+        )
+    if not file.get("downloadUrl"):
+        # The plugin can only read bytes the host signed; no URL, no read.
+        raise programs.ExperimentError("宿主未提供该二进制文件的读取通道。")
+    data = await asyncio.to_thread(
+        programs._snapshot_bytes, file, ops.session_context.session_id, candidate, limit
+    )
+    mime = file.get("mimeType") or ""
+    if not mime:
+        from . import file_page
+
+        mime = file_page.guess_media_type(candidate)
+    return data, "data:" + mime + ";base64," + b64encode(data).decode("ascii")
+
+
 async def document(ops, name, *, viewer=False):
     """Resolve session-relative documents. Only explicit previews can load large local files."""
     sid = getattr(getattr(ops, "session_context", None), "session_id", None)
@@ -421,7 +469,7 @@ async def document(ops, name, *, viewer=False):
         root, task = await ops.session.root(), None
     if absolute and not (root or task):
         raise programs.ExperimentError("文件不在当前会话的工作区内。")
-    short = relative(name, str(root or task or "/"))
+    short = relative(name, str(root or task or "/"), kinds=previewable if viewer else supported)
     if not short or (task and not short.startswith(("work/", "outputs/"))):
         raise programs.ExperimentError("请使用当前工作区内的文件路径。")
     choices = [short]
@@ -432,6 +480,21 @@ async def document(ops, name, *, viewer=False):
     for candidate in choices:
         reply = await ops.session.read_file(path=candidate)
         if reply.get("status") == "missing":
+            continue
+        binary_kind = (
+            viewer
+            and preview_kind.is_binary_document(preview_kind.document_kind(candidate, (reply.get("file") or {}).get("mimeType") or ""))
+        )
+        if binary_kind:
+            data, data_url = await _binary_document(ops, candidate, reply)
+            if not data:
+                raise programs.ExperimentError("文件为空，请检查是否已经写入完成。")
+            if selected and selected[1] != data:
+                raise programs.ExperimentError(
+                    "有多份不同的同名文件，请指定 work/ 或 outputs/ 下的路径。"
+                )
+            if not selected:
+                selected = (candidate, data, data_url)
             continue
         if viewer and reply.get("status") == "too_large":
             item = await large_document(ops, candidate, sid, root)
@@ -454,9 +517,11 @@ async def document(ops, name, *, viewer=False):
             selected = (candidate, data, mime)
     if not selected:
         raise programs.ExperimentError("当前工作区找不到该文件，请核对文件路径。")
-    path, data, mime = selected
+    path, data, tail = selected
+    if isinstance(tail, str) and tail.startswith("data:"):
+        return dict(name=Path(path).name, path=path, dataUrl=tail)
     return dict(
-        name=Path(path).name, path=path, content=data.decode("utf-8"), mimeType=mime
+        name=Path(path).name, path=path, content=data.decode("utf-8"), mimeType=tail
     )
 
 
