@@ -170,3 +170,30 @@ def schedule(ops, ref, state, v):
                 raise
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         return dict(error="快速审查记录不可用，请检查本地存储。")
+
+
+def cancel(version, path=None):
+    """Cancel one pending job. Settled or already cancelled jobs keep their record verbatim."""
+    task = (version or {}).get("quick_task")
+    if not isinstance(task, dict):
+        return None
+    if task.get("status", "queued") not in ("queued", "paused"):
+        return task
+    with _lock:
+        if path:
+            try:
+                if result(path, task):
+                    return task
+            except (OSError, ValueError):
+                pass
+        task["status"] = "cancelled"
+        task["cancelledAt"] = time.time()
+        for key, job in list(_jobs.items()):
+            if job.get("taskId") != task["id"]:
+                continue
+            job["status"] = "cancelled"
+            timer = _timers.pop(key, None)
+            if timer is not None:
+                timer.cancel()
+            _pending.discard(key)
+    return task

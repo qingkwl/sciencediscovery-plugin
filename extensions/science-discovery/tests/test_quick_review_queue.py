@@ -63,6 +63,59 @@ class QuickReviewQueue(unittest.TestCase):
                     quick.schedule(None, None, self.state, v)
                 self.assertEqual(timer.call_count, expected, v["quick_task"]["status"])
 
+    # --- A9/A16: 取消只动 queued/paused，幂等，兄弟隔离 ---
+
+    def test_cancel_only_moves_queued_or_paused(self):
+        for status in ("queued", "paused"):
+            v = version(5, status=status)
+            task = quick.cancel(v)
+            self.assertIs(task, v["quick_task"])
+            self.assertEqual(task["status"], "cancelled")
+            self.assertIn("cancelledAt", task)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "done.json"
+            done = version(6)
+            recovery.write(path, quick.check(done["quick_task"], "reports/test.md", done["text"], set()))
+            quick.cancel(done, path)
+            self.assertEqual(done["quick_task"]["status"], "queued")
+            self.assertNotIn("cancelledAt", done["quick_task"])
+        failed = version(7, status="failed")
+        quick.cancel(failed)
+        self.assertEqual(failed["quick_task"]["status"], "failed")
+        self.assertNotIn("cancelledAt", failed["quick_task"])
+        plain = dict(id=8, file="x.md")
+        self.assertIsNone(quick.cancel(plain))
+        self.assertIsNone(quick.cancel(None))
+
+    def test_cancel_is_idempotent_and_isolated(self):
+        one = version(1)
+        two = version(2)
+        state = {"versions": [one, two]}
+        quick.cancel(one)
+        first = one["quick_task"]["cancelledAt"]
+        quick.cancel(one)
+        self.assertEqual(one["quick_task"]["cancelledAt"], first)
+        self.assertEqual(two["quick_task"]["status"], "queued")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(quick, "location", return_value=Path(tmp) / "two.json"), \
+                mock.patch.object(quick.threading, "Timer") as timer:
+            self.v = two
+            quick.schedule(None, None, state, two)
+        self.assertEqual(timer.call_count, 1)
+
+    def test_cancel_unknown_version_is_ignored(self):
+        state = {"versions": [version(1)]}
+
+        def handler(vid):
+            return next((v for v in state["versions"]
+                         if str(v["id"]) == vid and v.get("quick_task")), None)
+
+        self.assertIsNone(handler("999"))
+        self.assertEqual(state["versions"][0]["quick_task"]["status"], "queued")
+        self.assertNotIn("cancelledAt", state["versions"][0]["quick_task"])
+        self.assertIsNone(quick.cancel({"id": 999}))
+        self.assertIsNone(quick.cancel(None))
+
 
 if __name__ == "__main__":
     unittest.main()
