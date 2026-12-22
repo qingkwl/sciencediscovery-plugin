@@ -272,8 +272,12 @@ def start_run(request: RunRequest) -> StreamingResponse:
         # would be the wrong way to make anything portable.
         raise HTTPException(status_code=400, detail={
             "code": "sandbox_unavailable",
-            "message": "no candidate isolation available: install Bubblewrap (bwrap) on Linux, "
-                       "or run on macOS where sandbox-exec ships with the system",
+            # Same refusal as the original launcher's 400: name the two
+            # platforms and their fix, and never imply an unsandboxed run.
+            "message": "no candidate isolation available: install Bubblewrap "
+                       "(sudo apt-get install -y bubblewrap or sudo dnf install -y "
+                       "bubblewrap) on Linux, or run on macOS where sandbox-exec "
+                       "ships with the system",
         })
 
     gate = StopGate()

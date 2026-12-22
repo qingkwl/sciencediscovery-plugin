@@ -367,12 +367,19 @@ async def frozen(ops, d):
 
 
 def capability():
-    from .sciencediscovery_evolve.vendor.puct.sandbox import detect_local_capability
+    from .sciencediscovery_evolve.vendor.puct.sandbox import (
+        detect_local_capability,
+        sandbox_unusable_message,
+    )
 
     cap = detect_local_capability()
     if cap.backend not in ("bwrap", "seatbelt"):
+        # 拒绝句保持不变（既有文案断言依赖开头），按探测原因追加操作者诊断
+        # （照 index.ts:338-344 的 sandboxUnusableMessage）。
+        detail = cap.detail or cap.proc_detail
         raise ExperimentError(
             "没有可用的隔离执行环境。Linux 请启用 bubblewrap，macOS 需 sandbox-exec。已阻止直接运行。"
+            + (f"（{sandbox_unusable_message(cap.bwrap_path, cap)}）" if detail else "")
         )
     return cap
 

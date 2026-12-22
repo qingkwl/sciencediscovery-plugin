@@ -632,6 +632,94 @@ def writable_roots(capability: "SandboxCapability", scratch: Path) -> List[str]:
     return []
 
 
+#: The ordered troubleshooting hint when bubblewrap is installed but cannot
+#: build a sandbox on this host, ported from ``SANDBOX_UNUSABLE_HINT``
+#: (index.ts:292-306). Three checks in order: container security profile,
+#: AppArmor, and only then the kernel switches.
+SANDBOX_UNUSABLE_HINT = "\n".join([
+    "bubblewrap is installed but cannot create a sandbox on this host.",
+    "The Web UI and control API still start; run_python and run_shell will fail.",
+    "Check, in this order:",
+    "  1. A container security profile is not blocking it. Docker Compose needs",
+    "     seccomp, apparmor and systempaths all unconfined.",
+    "  2. The host AppArmor configuration. Ubuntu 24.04+ restricts unprivileged",
+    "     user namespaces per profile, so a host can allow them without a sysctl.",
+    "  3. Only then the kernel switches, which need root and do not persist:",
+    "       sysctl kernel.unprivileged_userns_clone             # 1 where the knob exists",
+    "       sysctl kernel.apparmor_restrict_unprivileged_userns # read with step 2, not alone",
+])
+
+
+def seatbelt_unusable_message(seatbelt_path: str,
+                              capability: "SeatbeltCapability") -> str:
+    """Why Seatbelt refused the profile — ported from index.ts:272-281."""
+    detail = f": {capability.detail}" if capability.detail else "."
+    return (
+        f'Seatbelt at "{seatbelt_path}" could not apply the sandbox profile{detail} '
+        "The Web UI and control API may start, but run_python and run_shell must remain unavailable; "
+        "ScienceAgent never falls back to an unsandboxed process."
+    )
+
+
+def missing_sandbox_message(kind: str, executable: str, cause: str) -> str:
+    """The one-step install hint for a missing executable (index.ts:313-331)."""
+    if kind in ("bubblewrap", "bwrap"):
+        return "\n".join([
+            f'bubblewrap is not available: "{executable}" could not be started ({cause}).',
+            "Install the bubblewrap package, which provides the bwrap executable: "
+            "sudo apt-get install -y bubblewrap (Debian/Ubuntu) "
+            "or sudo dnf install -y bubblewrap (Fedora/RHEL/openEuler). Then recheck the Runner.",
+        ])
+    return "\n".join([
+        f'macOS sandbox-exec is not available: "{executable}" could not be started ({cause}).',
+        "It ships with macOS and is not installed separately; this usually means "
+        "ScienceDiscovery runs inside another sandbox, or SCIENCE_AGENT_SEATBELT_PATH "
+        "points elsewhere.",
+    ])
+
+
+def sandbox_unusable_message(bwrap_path: str, capability: "SandboxCapability") -> str:
+    """The unusable hint plus bubblewrap's own refusal (index.ts:338-344)."""
+    detail = capability.detail or capability.proc_detail
+    lead = f': {detail}' if detail else '.'
+    return f'bubblewrap at "{bwrap_path}" could not build a sandbox{lead}\n{SANDBOX_UNUSABLE_HINT}'
+
+
+def proc_fallback_message(bwrap_path: str, capability: "SandboxCapability") -> str:
+    """Why /proc was downgraded, worded for an operator (index.ts:351-361)."""
+    detail = capability.proc_detail or "the sandbox probe failed with --proc /proc"
+    return (
+        f'bubblewrap at "{bwrap_path}" cannot mount a fresh /proc here: {detail}. '
+        "Falling back to --ro-bind /proc /proc so executions still run. "
+        "In this weaker profile the sandbox sees the container's /proc — that is, the "
+        "surrounding container's process list — instead of only its own processes. "
+        "Docker's default readonlyPaths/maskedPaths cause this; the supported deployment "
+        "adds security_opt: systempaths=unconfined, which keeps the stronger fresh-procfs "
+        "profile. Do not use privileged to work around it."
+    )
+
+
+def disable_userns_omitted_message(bwrap_path: str, capability: "SandboxCapability") -> str:
+    """Why --disable-userns was dropped (index.ts:368-384)."""
+    consequence = (
+        "Namespace isolation, seccomp and the mount allowlist still apply, "
+        "but nested user namespaces inside executions are not blocked."
+    )
+    if capability.reason == "option-unknown":
+        return (
+            f'bubblewrap at "{bwrap_path}" does not support --disable-userns '
+            "(requires bwrap >= 0.8; Ubuntu 22.04 ships 0.6). "
+            f"{consequence} Upgrade bubblewrap for the stronger profile."
+        )
+    detail = capability.detail or "the sandbox probe failed with the option enabled"
+    return (
+        f'bubblewrap at "{bwrap_path}" supports --disable-userns but cannot use it here: {detail}. '
+        "This is expected under LXC and container runtimes that mount /proc/sys read-only, "
+        "because the option works by writing user.max_user_namespaces. "
+        f"The option is omitted so executions still run. {consequence}"
+    )
+
+
 def cpu_seconds_for(timeout: float) -> int:
     """The runner's ``--cpu-seconds``. At least 2: a one-second budget is spent
     before an interpreter has finished importing pandas."""
