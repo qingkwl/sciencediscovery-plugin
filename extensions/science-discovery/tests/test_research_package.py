@@ -244,6 +244,64 @@ class PackageTests(unittest.TestCase):
         j["files"]["project.json"] = j["files"].pop("会话实验草案")
         self.assertIsNone(evidence.reproduction(self.state, v))
 
+    def test_export_refuses_entry_ceiling_before_writing(self):
+        from unittest.mock import patch
+        from package.plugins.research import evidence
+        with patch.object(evidence, "RESEARCH_PACKAGE_MAX_ENTRIES", 2), \
+             patch.object(evidence.tarfile, "open") as opened:
+            with self.assertRaises(ValueError) as caught:
+                evidence.archive(self.state, "session")
+            opened.assert_not_called()
+        self.assertTrue(str(caught.exception))
+        with patch.object(evidence, "RESEARCH_PACKAGE_MAX_ENTRIES", 5):
+            raw = evidence.archive(self.state, "session")
+        self.assertGreater(len(raw), 0)
+
+    def test_export_refuses_oversized_records_metadata(self):
+        from unittest.mock import patch
+        from package.plugins.research import evidence
+        with patch.object(evidence, "RESEARCH_PACKAGE_MAX_METADATA_BYTES", 10), \
+             patch.object(evidence.tarfile, "open") as opened:
+            with self.assertRaises(ValueError) as caught:
+                evidence.archive(self.state, "session")
+            opened.assert_not_called()
+        self.assertTrue(str(caught.exception))
+
+    def test_export_refuses_package_over_total_cap(self):
+        from unittest.mock import patch
+        from package.plugins.research import evidence
+        with patch.object(evidence, "RESEARCH_PACKAGE_DEFAULT_MAX_BYTES", 1024), \
+             patch.object(evidence.tarfile, "open") as opened:
+            with self.assertRaises(ValueError) as caught:
+                evidence.archive(self.state, "session")
+            opened.assert_not_called()
+        self.assertTrue(str(caught.exception))
+
+    def test_export_refuses_oversized_single_file(self):
+        from unittest.mock import patch
+        from package.plugins.research import evidence
+        with patch.object(evidence, "RESEARCH_PACKAGE_MAX_FILE_BYTES", 5), \
+             patch.object(evidence.tarfile, "open") as opened:
+            with self.assertRaises(ValueError) as caught:
+                evidence.archive(self.state, "session")
+            opened.assert_not_called()
+        self.assertTrue(str(caught.exception))
+
+    def test_research_package_env_override_falls_back_on_bad_value(self):
+        from unittest.mock import patch
+        from package.plugins.research import evidence
+        mib = 1024 * 1024
+        default = evidence.RESEARCH_PACKAGE_DEFAULT_MAX_BYTES
+        with patch.dict("os.environ", {evidence.RESEARCH_PACKAGE_MAX_BYTES_ENV: ""}):
+            self.assertEqual(evidence.resolve_max_bytes(), default)
+        self.assertEqual(evidence.resolve_max_bytes(""), default)
+        for bad in ("not-a-number", "5g", "1", "1.5", str(9 * 1024 ** 3), str(999 * 1024 ** 3)):
+            self.assertEqual(evidence.resolve_max_bytes(bad), default)
+        self.assertEqual(evidence.resolve_max_bytes(str(64 * mib)), 64 * mib)
+        self.assertEqual(evidence.resolve_max_bytes(str(8 * 1024 ** 3 - 1)), 8 * 1024 ** 3 - 1)
+        with patch.dict("os.environ", {evidence.RESEARCH_PACKAGE_MAX_BYTES_ENV: str(64 * mib)}):
+            self.assertEqual(evidence.resolve_max_bytes(), 64 * mib)
+
 
 class ProjectPackage(unittest.IsolatedAsyncioTestCase):
     def setUp(self):

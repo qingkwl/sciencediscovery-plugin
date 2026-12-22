@@ -4,12 +4,74 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
 import json
+import logging
+import os
 import re
 import tarfile
 
 
 def encode(data):
     return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+# Export ceilings shared with the SD reader. Numbers follow the original
+# packages/research-package/src/index.ts:30-63 (entry, single-file, records
+# metadata and archive byte bounds) so the exporter never writes a package the
+# same build would refuse to read back.
+MIB = 1024 * 1024
+RESEARCH_PACKAGE_MAX_ENTRIES = 100_000
+RESEARCH_PACKAGE_MAX_FILE_BYTES = 32 * 1024 * MIB
+RESEARCH_PACKAGE_MAX_METADATA_BYTES = 64 * MIB
+RESEARCH_PACKAGE_DEFAULT_MAX_BYTES = 5 * 1024 * MIB
+# Largest size an 11-digit octal tar field can hold: 8 GiB - 1.
+RESEARCH_PACKAGE_MAX_MAX_BYTES = 8 * 1024 * MIB - 1
+RESEARCH_PACKAGE_MIN_MAX_BYTES = 64 * MIB
+RESEARCH_PACKAGE_MAX_BYTES_ENV = "SCIENCE_AGENT_RESEARCH_PACKAGE_MAX_BYTES"
+TAR_BLOCK = 512
+
+
+def resolve_max_bytes(raw=None):
+    """One archive byte cap: default 5 GiB, overridable by the environment in
+    [64 MiB, 8 GiB - 1]. A value that cannot be honoured falls back to the
+    default instead of raising, because this module is imported inside the host
+    extension process (index.ts:133-143 throws at startup; plugin logs only)."""
+    value = raw if raw is not None else os.environ.get(RESEARCH_PACKAGE_MAX_BYTES_ENV)
+    if value is None or str(value).strip() == "":
+        return RESEARCH_PACKAGE_DEFAULT_MAX_BYTES
+    text = str(value).strip()
+    if not re.fullmatch(r"[0-9]+", text):
+        logging.getLogger(__name__).debug("invalid %s: %r", RESEARCH_PACKAGE_MAX_BYTES_ENV, value)
+        return RESEARCH_PACKAGE_DEFAULT_MAX_BYTES
+    requested = int(text)
+    if requested < RESEARCH_PACKAGE_MIN_MAX_BYTES or requested > RESEARCH_PACKAGE_MAX_MAX_BYTES:
+        logging.getLogger(__name__).debug("out-of-range %s: %r", RESEARCH_PACKAGE_MAX_BYTES_ENV, value)
+        return RESEARCH_PACKAGE_DEFAULT_MAX_BYTES
+    return requested
+
+
+def _padded_size(size):
+    """One tar block plus the payload, rounded up: the size the archive charges
+    (index.ts:247 paddedSize)."""
+    return TAR_BLOCK + ((size + TAR_BLOCK - 1) // TAR_BLOCK) * TAR_BLOCK
+
+
+def _check_limits(files, manifest_bytes, max_bytes):
+    """Refuse before any tar header is written (index.ts:478-503).
+    Returns nothing; raises ValueError with a user-facing message."""
+    entries = len(files) + 1  # manifest.json is written next to files
+    if entries > RESEARCH_PACKAGE_MAX_ENTRIES:
+        raise ValueError("Research package exceeds the entry limit")
+    records_bytes = len(files["records.json"])
+    if records_bytes > RESEARCH_PACKAGE_MAX_METADATA_BYTES:
+        raise ValueError("Research package metadata entry is too large")
+    for data in files.values():
+        if len(data) > RESEARCH_PACKAGE_MAX_FILE_BYTES:
+            raise ValueError("Package object exceeds the size limit")
+    total = TAR_BLOCK * 2 + sum(
+        _padded_size(size) for size in [len(manifest_bytes), *(len(d) for d in files.values())]
+    )
+    if total > max_bytes:
+        raise ValueError("Research package exceeds the archive size limit")
 
 
 # Restrict exported extensions to passive formats the Desktop and plugin
@@ -565,10 +627,12 @@ def archive(state, token, *, reproduce=None):
         inventory=inventory,
         omissions=omissions,
     )
+    manifest_bytes = encode(manifest)
+    _check_limits(files, manifest_bytes, resolve_max_bytes())
     with tarfile.open(
         fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=5
     ) as tar:
-        for path, data in {"manifest.json": encode(manifest), **ordered}.items():
+        for path, data in {"manifest.json": manifest_bytes, **ordered}.items():
             entry = tarfile.TarInfo(path)
             entry.size = len(data)
             tar.addfile(entry, BytesIO(data))
