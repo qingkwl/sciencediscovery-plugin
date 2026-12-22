@@ -123,11 +123,13 @@ async def reader(ops, file):
     except (ValueError, OSError):
         inspect_js = inspect_css = ""
     import json
+    from . import reader_font
 
     payload = (
         json.dumps(
             dict({k: file.get(k) or "" for k in ("name", "content", "mimeType")},
-                 experimentSource=file.get("experimentSource") is True, report=file.get("report")),
+                 experimentSource=file.get("experimentSource") is True, report=file.get("report"),
+                 readerFont=reader_font.normalize_reader_font_size(file.get("readerFont"))),
             ensure_ascii=False,
         )
         .replace("<", r"\u003c")
