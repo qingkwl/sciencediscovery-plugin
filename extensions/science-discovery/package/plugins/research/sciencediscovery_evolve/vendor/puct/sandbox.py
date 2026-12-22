@@ -272,9 +272,13 @@ _probe_cache: Dict[Tuple[str, float], SandboxCapability] = {}
 _probe_cache_lock = threading.Lock()
 
 
-def _bwrap_capability(bwrap_path: str, timeout: float = SANDBOX_PROBE_TIMEOUT_S) -> SandboxCapability:
+def _bwrap_capability(bwrap_path: str, timeout: float = SANDBOX_PROBE_TIMEOUT_S,
+                      *, refresh: bool = False) -> SandboxCapability:
     """Probe one bwrap binary once per process and reuse the answer."""
     key = (bwrap_path, timeout)
+    if refresh:
+        with _probe_cache_lock:
+            _probe_cache.pop(key, None)
     with _probe_cache_lock:
         cached = _probe_cache.get(key)
     if cached is not None:
@@ -285,10 +289,11 @@ def _bwrap_capability(bwrap_path: str, timeout: float = SANDBOX_PROBE_TIMEOUT_S)
     return result
 
 
-def detect_bwrap_capability(bwrap_path: str, timeout: float = SANDBOX_PROBE_TIMEOUT_S) -> SandboxCapability:
+def detect_bwrap_capability(bwrap_path: str, timeout: float = SANDBOX_PROBE_TIMEOUT_S,
+                            *, refresh: bool = False) -> SandboxCapability:
     """Detect and cache whether this bubblewrap can build a sandbox, and with
-    which hardening. Public entry used by both the probe and tests."""
-    return _bwrap_capability(bwrap_path, timeout)
+    which hardening. ``refresh`` drops the cached answer first."""
+    return _bwrap_capability(bwrap_path, timeout, refresh=refresh)
 
 
 _seatbelt_cache: Dict[Tuple[str, float], SeatbeltCapability] = {}
@@ -318,9 +323,13 @@ def _probe_seatbelt(seatbelt_path: str, timeout: float) -> SeatbeltCapability:
 
 
 def detect_seatbelt_capability(seatbelt_path: str,
-                               timeout: float = SANDBOX_PROBE_TIMEOUT_S) -> SeatbeltCapability:
+                               timeout: float = SANDBOX_PROBE_TIMEOUT_S,
+                               *, refresh: bool = False) -> SeatbeltCapability:
     """Detect and cache whether macOS Seatbelt can apply a real profile."""
     key = (seatbelt_path, timeout)
+    if refresh:
+        with _seatbelt_cache_lock:
+            _seatbelt_cache.pop(key, None)
     with _seatbelt_cache_lock:
         cached = _seatbelt_cache.get(key)
     if cached is not None:
@@ -339,12 +348,14 @@ def reset_capability_cache() -> None:
         _seatbelt_cache.clear()
 
 
-def detect_local_capability() -> SandboxCapability:
+def detect_local_capability(refresh: bool = False) -> SandboxCapability:
     """A local fallback for tests and for a sidecar started without a probe.
 
     Deliberately not used on the run path: the control plane's probe is the
     authority, because it knows about the container corrections.
     """
+    if refresh:
+        reset_capability_cache()
     bwrap_path = shutil.which("bwrap")
     if bwrap_path:
         cap = _bwrap_capability(bwrap_path)

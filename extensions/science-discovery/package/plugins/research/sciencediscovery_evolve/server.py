@@ -200,7 +200,9 @@ def health() -> dict[str, str]:
         in_flight = len(_running)
     # The local probe is reported for diagnosis only. What a run actually uses
     # comes from the control plane, which knows about the container corrections.
-    local = detect_local_capability()
+    # Refresh on every health check so a host repaired while the sidecar runs
+    # is observed without a restart (A15).
+    local = detect_local_capability(refresh=True)
     return {
         "engine": ",".join(sorted(ENGINES)),
         "running": str(in_flight),

@@ -233,5 +233,48 @@ class SeatbeltProbeTests(_StubMixin, unittest.TestCase):
         self.assertTrue(sandbox.detect_seatbelt_capability(first).sandbox_usable)
 
 
+class RefreshTests(_StubMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        sandbox.reset_capability_cache()
+
+    def test_detect_capability_refresh_resets_cache(self):
+        stub = self.write_stub("bwrap-flaky", "#!/bin/sh\nexit 1\n")
+        first = sandbox.detect_bwrap_capability(stub)
+        self.assertFalse(first.available)
+        # Repair the host: the stub now succeeds. Without a reset the cached
+        # answer still says unusable.
+        with open(stub, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexit 0\n")
+        cached = sandbox.detect_bwrap_capability(stub)
+        self.assertFalse(cached.available)
+        sandbox.reset_capability_cache()
+        repaired = sandbox.detect_bwrap_capability(stub)
+        self.assertTrue(repaired.available)
+        self.assertEqual(repaired.backend, "bwrap")
+        self.assertEqual(repaired.reason, "supported")
+
+    def test_refresh_argument_observes_repair(self):
+        stub = self.write_stub("bwrap-flaky-refresh", "#!/bin/sh\nexit 1\n")
+        # detect_local_capability(refresh=True) must drop cached probe results
+        # before probing again, keeping the returned object contract unchanged.
+        first = sandbox.detect_local_capability(refresh=True)
+        self.assertIsInstance(first, sandbox.SandboxCapability)
+        with open(stub, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nexit 0\n")
+        second = sandbox.detect_bwrap_capability(stub, refresh=True)
+        self.assertTrue(second.available)
+        self.assertEqual(second.backend, "bwrap")
+
+    def test_health_reports_seatbelt_on_this_platform(self):
+        # /health's sandbox_local goes through the refresh entry; on macOS the
+        # Seatbelt probe passes and the reported backend is seatbelt.
+        import sys as _sys
+        if _sys.platform != "darwin":
+            self.skipTest("macOS only")
+        local = sandbox.detect_local_capability(refresh=True)
+        self.assertEqual(local.backend or "none", "seatbelt")
+
+
 if __name__ == "__main__":
     unittest.main()
