@@ -1,5 +1,6 @@
 """Host resources take precedence over the bundled fallback."""
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 import unittest
@@ -160,3 +161,50 @@ class Skills(unittest.IsolatedAsyncioTestCase):
         for overrides in (dict(content="My own report"), dict(origin=str(self.root)),
                           dict(enabled=False), dict(installed=False), dict(origin=None)):
             self.assertFalse(setup_sd.native_skill(name, dict(row, **overrides)))
+
+    def test_bundled_reference_links_resolve(self):
+        # 仿原版 bundled-references.test.ts：扫描所有 SKILL.md 的
+        # ](references/...) 链接，每个链接文件必须存在且非空
+        pattern = re.compile(r"\[[^\]]*\]\((references/[^)#]+)(?:#[^)]*)?\)")
+        checked = 0
+        for doc in skill_docs():
+            body = doc.read_text(encoding="utf-8").split("---", 2)[-1]
+            for match in pattern.finditer(body):
+                ref = (doc.parent / match.group(1)).resolve()
+                self.assertTrue(
+                    ref.is_file(),
+                    f"{doc.parent.name} 链接缺失: {match.group(1)}",
+                )
+                self.assertTrue(
+                    ref.read_text(encoding="utf-8").strip(),
+                    f"{doc.parent.name} 引用为空: {match.group(1)}",
+                )
+                checked += 1
+        self.assertGreaterEqual(checked, 8, "至少 5 个技能应有链接（合计 ≥8 个链接）")
+
+    def test_pre_249_whitelist_keeps_native(self):
+        # 0.9.244 老正文（无链接版）从 git 基线取，哈希应命中 _PRE_249
+        for name in setup_sd._PRE_249:
+            origin = setup_sd.PACKAGE.parents[2] / f"0.9.244/plugins/research/resources/skills" / name
+            row = dict(name=name, installed=True, enabled=True, source="local",
+                       origin=str(origin), content="old body without links")
+            self.assertFalse(setup_sd.native_skill(name, row))  # 假正文不命中
+            # 真老正文：从 git show bc1e375 取
+            old = subprocess.run(
+                ["git", "show",
+                 f"bc1e375:extensions/science-discovery/package/plugins/research/resources/skills/{name}/SKILL.md"],
+                capture_output=True, text=True, cwd=str(setup_sd.PACKAGE.parents[3]),
+            ).stdout
+            body = old.split("---", 2)[-1].strip()
+            row["content"] = body
+            self.assertTrue(
+                setup_sd.native_skill(name, row),
+                f"{name} 老正文应命中 _PRE_249 白名单",
+            )
+
+    def test_pre_249_covers_changed_skills(self):
+        self.assertEqual(
+            set(setup_sd._PRE_249),
+            {"assessment-screening", "code-engineer", "evolve-design",
+             "insight-aggregator", "science-research-team"},
+        )

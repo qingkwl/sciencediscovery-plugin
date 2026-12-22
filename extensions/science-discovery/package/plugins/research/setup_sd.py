@@ -84,6 +84,11 @@ _EVOLVE_PRE_208 = "6625e64c9bddfe1767ce572d0a629bda195bb00147e60946acc85bc48dbbd
 _PRE_218 = {'evolve-design': '5e49afaedd33d5511168bf13055d3e9fad1bc733dbc320f74d67404e289b3853', 'idea-tree-team': '8d0213a1d565b71096f8504cfc545b97d0027061ea20a00c947d8361594ae6a5'}
 
 
+# Skills bodies gained reference links in 0.9.249. Users running older
+# packages (<= 0.9.248) keep native origin matching via these body hashes.
+_PRE_249 = {'assessment-screening': '5972a40e66a00bba592c25b13ae7ffeb4a07ca1ddec4e380498cc1a7e575142f', 'code-engineer': '3c6d06ce98fd99a0408bcd1e34f31081f610bf538f771ed67f504fd15a63b39f', 'evolve-design': 'a00f55ed3d8b71f297eea6062fc131ed110b2ffba050aa2f9285bfe6a3fdce70', 'insight-aggregator': 'e53d310b7099ce0046da53a1a3bdd0a62d5978c6591595f7ea72ff07e6c5d8d8', 'science-research-team': '032a49e2d87322493f91b5e5457b12cf9f495b543dc5076cb663f3a7311218f4'}
+
+
 def native_skill(name, info):
     """Match only the adapter we imported, including previous package versions."""
     if not re.fullmatch("[a-z][a-z0-9-]*", name) or not (
@@ -109,6 +114,8 @@ def native_skill(name, info):
                 and hashlib.sha256(installed.encode("utf-8")).hexdigest() == "5696c1a63f23724081221314ecfd123780f6aaf8ee7eb4ee307e033e4100f1e5"):
             return True
         if int(version.split(".")[-1]) <= 217 and _PRE_218.get(name) == hashlib.sha256(installed.encode("utf-8")).hexdigest():
+            return True
+        if int(version.split(".")[-1]) <= 248 and _PRE_249.get(name) == hashlib.sha256(installed.encode("utf-8")).hexdigest():
             return True
         return (name == "evolve-design" and 80 <= int(version.split(".")[-1]) <= 207
                 and hashlib.sha256(installed.encode("utf-8")).hexdigest() == _EVOLVE_PRE_208)

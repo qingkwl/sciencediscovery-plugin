@@ -32,3 +32,5 @@ metadata:
 - 已有完整基线与评估器时调用 create_evolve_run，传 mode=custom_script、statement、howScored、expansions、workers 和 algorithm。起点在 startingPointText 和 startingPointPath 中选一个，评估器在 evaluatorSource 和 evaluatorPath 中选一个。文件路径相对工作区。使用规范化的 0–1 指标，默认 score 越大越好。评估器仅读取 SCIENCE_AGENT_SHARDS 指定的分片，捕获候选导入或执行失败，把 valid=false 和原因写入 SCIENCE_AGENT_RESULT 后正常退出。正常结果写 valid=true 和 metrics。提交后等待主对话审批。
 - 只有明确以文本质量为目标才传 mode=llm_judge、startingPointText、rubric、workers=1。没有原稿时先起草并让用户看到。用户指定独立评审模型时保留其配置，不要擅自切换。
 - 已有草案时不要重复创建。在第 2 步「确认」只打开预算。在第 3 步必须明确授权启动。提交成功后简述状态并结束本轮，不轮询；用户询问进度才调用 get_evolve_run。没有改进时明确保留基线，给出实测值和限制。
+
+程序实验的脚本与评估器细节见 [references/custom-script.md](references/custom-script.md)。
