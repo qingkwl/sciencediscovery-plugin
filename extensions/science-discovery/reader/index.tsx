@@ -31,14 +31,18 @@ function Viewer(){
    // A previous file must not be readable or downloadable as the new one.
    setPack(null);setFile({name:"",content:""});setRaw(false);error("");
    if(f.size>20*1024*1024){error("请打开 20 MB 以内的文件。");return}
-   if(!/\.(pdb|ent|cif|mcif|mmcif|pqr|sdf|mol2?|xyz|md|json|csv|tsv|py|txt|xlsx|sdresearch)$/i.test(f.name)){error("暂不支持这种格式。");return}
+   // Extension-first dispatch, case-insensitive, query string not part of it
+   // (upstream preview-kind.ts): a picture or a PDF is read as bytes.
+   const ext=f.name.split(/[?#]/,1)[0].toLowerCase().match(/\.([a-z0-9]+)$/)?.[1]??"";
+   const binary=/(png|jpe?g|gif|webp|bmp|svg|avif|ico|tiff?|pdf|xlsx)$/.test(ext);
+   if(!binary&&!/(pdb|ent|cif|mcif|mmcif|pqr|sdf|mol2?|xyz|md|markdown|json|csv|tsv|py|pyw|txt|html?|log|sdresearch)$/.test(ext)){error("暂不支持这种格式。");return}
    try{
-     if(/\.sdresearch$/i.test(f.name)){
+     if(ext==="sdresearch"){
        const data=await inspect(f);
        if(request!==generation.current)return;
        setPack({...data,key:request});selectDoc(data.docs[0]);return;
      }
-     if(/\.xlsx$/i.test(f.name)){
+     if(binary){
        const dataUrl=await new Promise<string>((resolve,reject)=>{
          const reader=new FileReader();
          reader.onload=()=>resolve(String(reader.result));
@@ -57,10 +61,10 @@ function Viewer(){
  const slot={label:file.name,path:file.name,loading:false,content:file.content,mediaType:file.mimeType,dataUrl:file.dataUrl};
  const open=()=>pick.current.click();
  return <main onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();load(e.dataTransfer.files[0])}}>
- <input hidden ref={pick} type="file" accept=".pdb,.cif,.mmcif,.mcif,.ent,.mol,.mol2,.sdf,.xyz,.pqr,.md,.csv,.tsv,.py,.json,.txt,.xlsx,.sdresearch" onChange={e=>{load(e.target.files[0]);e.target.value=""}}/>
- <header><strong>{file.name||"结构与文档"}</strong><div><button onClick={open} title="PDB · mmCIF · CIF · SDF · MOL2 · XYZ，单个文件不超过 20 MB">打开本地文件</button>{file.content&&<a download={experimentCode ? file.name : safeName(file.name)} href={"data:text/plain;charset=utf-8,"+encodeURIComponent((file.content.toWellFormed?.()??file.content))}>{experimentCode ? "下载源码 .py" : "下载"}</a>}{file.content&&<button onClick={toggleSource}>{raw?"预览":"源文"}</button>}</div></header>
+ <input hidden ref={pick} type="file" accept=".pdb,.cif,.mmcif,.mcif,.ent,.mol,.mol2,.sdf,.xyz,.pqr,.md,.markdown,.csv,.tsv,.py,.json,.txt,.html,.htm,.log,.png,.jpg,.jpeg,.gif,.webp,.bmp,.svg,.pdf,.xlsx,.sdresearch" onChange={e=>{load(e.target.files[0]);e.target.value=""}}/>
+ <header><strong>{file.name||"结构与文档"}</strong><div><button onClick={open} title="PDB · mmCIF · CIF · SDF · MOL2 · XYZ，单个文件不超过 20 MB">打开本地文件</button>{file.content&&<a download={experimentCode ? file.name : safeName(file.name)} href={"data:text/plain;charset=utf-8,"+encodeURIComponent((file.content.toWellFormed?.()??file.content))}>{experimentCode ? "下载源码 .py" : "下载"}</a>}{file.dataUrl&&<a download={file.name} href={file.dataUrl}>下载</a>}{file.content&&<button onClick={toggleSource}>{raw?"预览":"源文"}</button>}</div></header>
  {pack&&<div className="package"><span>{pack.title}　·　只读</span><select aria-label="研究包文件" onChange={e=>selectDoc(pack.docs[Number(e.target.value)])} key={pack.key}><option value="0">研究包说明</option>{pack.docs.slice(1).map((doc,i)=><option key={i+1} value={i+1}>{doc.name}</option>)}</select></div>}
  {err&&<p role="alert">{err}</p>}
- <article className="panel-doc">{!file.name?<button onClick={open} className="drop"><strong>拖入结构、文档或研究包</strong><span>PDB · mmCIF · CIF · SDF · MOL2 · XYZ，单个文件不超过 20 MB</span><small>仅在本机显示，不上传到模型</small></button>:raw||/\.html?$/i.test(file.name)||/text\/html/i.test(file.mimeType||"")?<pre>{file.content}</pre>:file.report?<Report key={file.name} slot={slot} snapshot={firstReport.current?file.report:{...file.report,focus:undefined}}/>:<DocumentPreview key={file.name+String(file.content?.length)} slot={slot} expanded={true} onExpand={()=>{}}/>}</article></main>
+ <article className="panel-doc">{!file.name?<button onClick={open} className="drop"><strong>拖入结构、文档或研究包</strong><span>PDB · mmCIF · CIF · SDF · MOL2 · XYZ，单个文件不超过 20 MB</span><small>仅在本机显示，不上传到模型</small></button>:raw?<pre>{file.content}</pre>:file.report?<Report key={file.name} slot={slot} snapshot={firstReport.current?file.report:{...file.report,focus:undefined}}/>:<DocumentPreview key={file.name+String(file.content?.length)+String(file.dataUrl?.length)} slot={slot} expanded={true} onExpand={()=>{}}/>}</article></main>
 }
 createRoot(document.getElementById("root")!).render(initial.mimeType==="application/x-sd-replay" ? <Replay data={JSON.parse(initial.content)}/> : <Viewer/>);

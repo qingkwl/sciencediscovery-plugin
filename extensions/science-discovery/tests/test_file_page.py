@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from package.plugins.research import file_page
+from package.plugins.research import file_page, preview_kind
 
 # First bytes of a real PNG: signature, IHDR length, and chunk type.
 PNG_HEADER = bytes(
@@ -142,6 +142,78 @@ class ReadTextFilePageTests(unittest.TestCase):
             self.assertEqual(page["text"], "")
             self.assertFalse(page["hasMore"])
             self.assertEqual(page["endLine"], 49)
+
+
+class PreviewKindTests(unittest.TestCase):
+    """Aligned with SD upstream preview-kind.test.ts."""
+
+    def test_extension_decides_despite_octet_stream(self):
+        self.assertEqual(preview_kind.document_kind("plot.py", "application/octet-stream"), "python")
+        self.assertEqual(preview_kind.document_kind("results.xlsx", "application/octet-stream"), "sheet")
+        self.assertEqual(preview_kind.document_kind("figure.png", "application/octet-stream"), "image")
+        self.assertEqual(preview_kind.document_kind("paper.pdf", "application/octet-stream"), "pdf")
+        self.assertEqual(preview_kind.document_kind("samples.csv", "text/plain"), "csv")
+
+    def test_case_and_query_string(self):
+        self.assertEqual(preview_kind.document_kind("DATA.XLSX"), "sheet")
+        self.assertEqual(preview_kind.document_kind("Figure.PNG"), "image")
+        self.assertEqual(preview_kind.document_kind("report.md?v=2"), "markdown")
+
+    def test_binary_documents(self):
+        for name in ("a.png", "a.pdf", "a.xlsx"):
+            self.assertTrue(preview_kind.is_binary_document(preview_kind.document_kind(name)), name)
+        for name in ("a.py", "a.csv", "a.md", "a.txt"):
+            self.assertFalse(preview_kind.is_binary_document(preview_kind.document_kind(name)), name)
+
+    def test_media_type_for_extensionless_names(self):
+        self.assertEqual(preview_kind.document_kind("attachment", "image/jpeg"), "image")
+        self.assertEqual(
+            preview_kind.document_kind("attachment", preview_kind.XLSX_MEDIA_TYPE + "; charset=binary"),
+            "sheet",
+        )
+        self.assertEqual(preview_kind.document_kind("attachment", "application/pdf"), "pdf")
+        self.assertEqual(preview_kind.document_kind("attachment", "text/csv"), "csv")
+        self.assertEqual(preview_kind.document_kind("attachment", "text/markdown"), "markdown")
+
+    def test_prose_source_and_unknown(self):
+        self.assertEqual(preview_kind.document_kind("notes.txt"), "prose")
+        self.assertEqual(preview_kind.document_kind("run.log"), "source")
+        self.assertEqual(preview_kind.document_kind("Makefile"), "source")
+        self.assertEqual(preview_kind.document_kind("", "text/plain"), "source")
+
+    def test_unrenderable_containers(self):
+        for name in (
+            "report.docx", "deck.pptx", "notes.odt", "sheet.ods", "slides.odp",
+            "old.doc", "old.xls", "legacy.xlsb", "bundle.zip", "archive.tar",
+            "archive.gz", "archive.7z", "archive.rar", "book.epub",
+        ):
+            self.assertEqual(preview_kind.document_kind(name), "unrenderable", name)
+
+    def test_text_kinds_keep_reading_as_text(self):
+        self.assertEqual(preview_kind.document_kind("run.log", ""), "source")
+        self.assertEqual(preview_kind.document_kind("pyproject.toml", ""), "source")
+        self.assertEqual(preview_kind.document_kind("plot.py", ""), "python")
+        self.assertEqual(preview_kind.document_kind("notes.txt", ""), "prose")
+        self.assertEqual(preview_kind.document_kind("samples.csv", ""), "csv")
+
+    def test_unrenderable_media_types(self):
+        for type_ in (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            "application/vnd.oasis.opendocument.text",
+            "application/zip",
+        ):
+            self.assertEqual(preview_kind.document_kind("attachment", type_), "unrenderable", type_)
+
+    def test_workbook_is_sheet(self):
+        self.assertEqual(preview_kind.document_kind("results.xlsx"), "sheet")
+        self.assertEqual(preview_kind.document_kind("attachment", preview_kind.XLSX_MEDIA_TYPE), "sheet")
+        self.assertTrue(preview_kind.is_binary_document(preview_kind.document_kind("results.xlsx")))
+
+    def test_delimited_separator(self):
+        self.assertEqual(preview_kind.delimited_separator("samples.tsv"), "\t")
+        self.assertIsNone(preview_kind.delimited_separator("samples.csv"))
+        self.assertIsNone(preview_kind.delimited_separator("samples"))
 
 
 if __name__ == "__main__":
