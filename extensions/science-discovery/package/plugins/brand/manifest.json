@@ -3,7 +3,7 @@
   "package_type": "extension",
   "package": {
     "id": "science.discovery.brand",
-    "version": "0.9.253",
+    "version": "0.9.259",
     "domain": "gateway"
   },
   "display": {
