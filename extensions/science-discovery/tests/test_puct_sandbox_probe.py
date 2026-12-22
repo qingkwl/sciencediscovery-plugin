@@ -186,5 +186,52 @@ class BwrapProbeTests(_StubMixin, unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 
+class SeatbeltProbeTests(_StubMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        sandbox.reset_capability_cache()
+
+    def test_seatbelt_probe_profile_and_cache(self):
+        args_log = self.workspace / "seatbelt-args.log"
+        stub = self.write_stub(
+            "sandbox-exec-ok",
+            f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {shell_quote(str(args_log))}\nexit 0\n",
+        )
+        cap = sandbox.detect_seatbelt_capability(stub)
+        self.assertTrue(cap.sandbox_usable)
+        self.assertEqual(cap.reason, "supported")
+        self.assertEqual(cap.detail, "")
+        args = args_log.read_text(encoding="utf-8")
+        self.assertIn("-p", args)
+        self.assertIn("(deny default)", args)
+        self.assertIn("(allow process-exec)", args)
+        self.assertIn("(allow file-read*)", args)
+        self.assertIn("/usr/bin/true", args)
+
+        # Second call reuses the cached result: the stub's log is not rewritten.
+        args_log.write_text("untouched\n", encoding="utf-8")
+        again = sandbox.detect_seatbelt_capability(stub)
+        self.assertEqual(again, cap)
+        self.assertEqual(args_log.read_text(encoding="utf-8"), "untouched\n")
+
+    def test_seatbelt_probe_failure_reports_unusable(self):
+        stub = self.write_stub(
+            "sandbox-exec-fails",
+            "#!/bin/sh\necho 'first' >&2\necho 'sandbox-exec: sandbox_apply: Operation not permitted' >&2\nexit 1\n",
+        )
+        cap = sandbox.detect_seatbelt_capability(stub)
+        self.assertFalse(cap.sandbox_usable)
+        self.assertEqual(cap.reason, "sandbox-unusable")
+        self.assertIn("Operation not permitted", cap.detail)
+
+    def test_seatbelt_cache_is_per_path(self):
+        other = self.write_stub("sandbox-exec-second", "#!/bin/sh\nexit 0\n")
+        first = self.write_stub("sandbox-exec-first", "#!/bin/sh\nexit 0\n")
+        self.assertTrue(sandbox.detect_seatbelt_capability(first).sandbox_usable)
+        self.assertTrue(sandbox.detect_seatbelt_capability(other).sandbox_usable)
+        sandbox.reset_capability_cache()
+        self.assertTrue(sandbox.detect_seatbelt_capability(first).sandbox_usable)
+
+
 if __name__ == "__main__":
     unittest.main()

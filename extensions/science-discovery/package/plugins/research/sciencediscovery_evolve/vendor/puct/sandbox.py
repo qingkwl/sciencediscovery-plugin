@@ -95,6 +95,29 @@ class SandboxUnavailable(RuntimeError):
     """Raised instead of running model-written code unconfined."""
 
 
+#: A deliberately small real probe. Presence of sandbox-exec is insufficient:
+#: launch constraints, nested sandboxes, or future macOS changes may still
+#: reject profile application. The profile also proves that deny-by-default,
+#: process execution, and the system runtime read surface work together.
+SEATBELT_PROBE_PROFILE = " ".join([
+    "(version 1)",
+    "(deny default)",
+    "(allow process-exec)",
+    "(allow file-read*)",
+])
+SEATBELT_PATH = "/usr/bin/sandbox-exec"
+
+
+@dataclass(frozen=True)
+class SeatbeltCapability:
+    """What the Seatbelt profile probe found."""
+
+    sandbox_usable: bool = False
+    reason: str = "sandbox-unusable"
+    #: sandbox-exec's failure line, retained for operator diagnostics.
+    detail: str = ""
+
+
 @dataclass(frozen=True)
 class SandboxCapability:
     """What the control plane's probe found, handed down with the run.
@@ -268,10 +291,52 @@ def detect_bwrap_capability(bwrap_path: str, timeout: float = SANDBOX_PROBE_TIME
     return _bwrap_capability(bwrap_path, timeout)
 
 
+_seatbelt_cache: Dict[Tuple[str, float], SeatbeltCapability] = {}
+_seatbelt_cache_lock = threading.Lock()
+
+
+def _probe_seatbelt(seatbelt_path: str, timeout: float) -> SeatbeltCapability:
+    """Run a real Seatbelt profile probe: ``-p <profile> /usr/bin/true``."""
+    try:
+        completed = subprocess.run(
+            [seatbelt_path, "-p", SEATBELT_PROBE_PROFILE, "/usr/bin/true"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=timeout, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return SeatbeltCapability(sandbox_usable=False, reason="sandbox-unusable",
+                                  detail=_probe_failure_detail(stderr, "timed out"))
+    except OSError as exc:
+        return SeatbeltCapability(sandbox_usable=False, reason="sandbox-unusable",
+                                  detail=_probe_failure_detail(None, exc))
+    if completed.returncode == 0:
+        return SeatbeltCapability(sandbox_usable=True, reason="supported")
+    stderr = completed.stderr.decode("utf-8", "replace")[:SANDBOX_PROBE_OUTPUT_LIMIT]
+    return SeatbeltCapability(sandbox_usable=False, reason="sandbox-unusable",
+                              detail=_probe_failure_detail(stderr, f"exit {completed.returncode}"))
+
+
+def detect_seatbelt_capability(seatbelt_path: str,
+                               timeout: float = SANDBOX_PROBE_TIMEOUT_S) -> SeatbeltCapability:
+    """Detect and cache whether macOS Seatbelt can apply a real profile."""
+    key = (seatbelt_path, timeout)
+    with _seatbelt_cache_lock:
+        cached = _seatbelt_cache.get(key)
+    if cached is not None:
+        return cached
+    result = _probe_seatbelt(seatbelt_path, timeout)
+    with _seatbelt_cache_lock:
+        _seatbelt_cache[key] = result
+    return result
+
+
 def reset_capability_cache() -> None:
     """Drop cached probe results so a repaired host is observed again."""
     with _probe_cache_lock:
         _probe_cache.clear()
+    with _seatbelt_cache_lock:
+        _seatbelt_cache.clear()
 
 
 def detect_local_capability() -> SandboxCapability:
@@ -285,8 +350,10 @@ def detect_local_capability() -> SandboxCapability:
         cap = _bwrap_capability(bwrap_path)
         if cap.available:
             return cap
-    if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists():
-        return SandboxCapability(backend="seatbelt")
+    if sys.platform == "darwin" and Path(SEATBELT_PATH).exists():
+        seatbelt = detect_seatbelt_capability(SEATBELT_PATH)
+        if seatbelt.sandbox_usable:
+            return SandboxCapability(backend="seatbelt")
     return SandboxCapability()
 
 
