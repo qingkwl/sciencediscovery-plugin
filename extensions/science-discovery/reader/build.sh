@@ -9,6 +9,7 @@ cp -r "$sd/apps/desktop/src" "$dst/src"
 ln -s "$sd/apps/desktop/node_modules" "$dst/node_modules"
 cp reader/Report.tsx reader/report.css reader/index.tsx reader/Evidence.ts reader/reader.css "$dst/src/"
 cp reader/reader-font.ts reader/ReaderFontControls.tsx "$dst/src/"
+cp reader/JsonDocument.tsx "$dst/src/"
 cp reader/Replay.tsx reader/scoreScale.ts reader/replay.css reader/chartText.ts "$dst/src/"
 
 cp reader/Molstar.tsx "$dst/src/"

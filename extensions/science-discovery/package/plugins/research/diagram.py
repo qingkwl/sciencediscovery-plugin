@@ -123,13 +123,27 @@ async def reader(ops, file):
     except (ValueError, OSError):
         inspect_js = inspect_css = ""
     import json
+    from . import json_view
     from . import reader_font
+
+    # The JSON notice is derived where the budget is known, not in the page:
+    # over-budget and invalid documents get their notice server-side, local
+    # files fall back to the component's own mirror of the same rule.
+    json_notice = ""
+    content = file.get("content") or ""
+    if content and (file.get("name") or "").lower().endswith(".json"):
+        view = json_view.build_view(content)
+        if view.get("truncated"):
+            json_notice = "文件超过表格显示预算，已按原文显示，可下载后查看。"
+        elif view.get("invalid"):
+            json_notice = "JSON 解析失败，文件可能被截断，已按原文显示。"
 
     payload = (
         json.dumps(
             dict({k: file.get(k) or "" for k in ("name", "content", "mimeType")},
                  experimentSource=file.get("experimentSource") is True, report=file.get("report"),
-                 readerFont=reader_font.normalize_reader_font_size(file.get("readerFont"))),
+                 readerFont=reader_font.normalize_reader_font_size(file.get("readerFont")),
+                 jsonNotice=json_notice),
             ensure_ascii=False,
         )
         .replace("<", r"\u003c")

@@ -3,6 +3,7 @@ import {Replay} from "./Replay";
 import {createRoot} from "react-dom/client";
 import {useState,useRef,useEffect} from "react";
 import {DocumentPreview} from "./views/DocumentPreview";
+import {JsonDocument} from "./JsonDocument";
 import "./styles/tokens.css";
 import "./styles/workspace.css";
 import "./styles/conversation.css";
@@ -73,6 +74,9 @@ function Viewer(){
    }
  }
  const slot={label:file.name,path:file.name,loading:false,content:file.content,mediaType:file.mimeType,dataUrl:file.dataUrl};
+ // Extension dispatch decides the JSON table the same way the plugin's
+ // preview-kind does: a .json name (or JSON media type) is tabular first.
+ const jsonDoc=!!(file.content&&!file.dataUrl&&!file.report&&/\.json$/i.test(file.name)||(typeof file.mimeType==="string"&&/json/i.test(file.mimeType)&&file.content&&!file.dataUrl&&!file.report));
  const open=()=>pick.current.click();
  return <main className={fixed?"is-fixed":""} onDragOver={e=>e.preventDefault()} onDrop={e=>{e.preventDefault();load(e.dataTransfer.files[0])}} style={fixed&&textDoc?readerFontStyle(fontSize):undefined}>
  <input hidden ref={pick} type="file" accept=".pdb,.cif,.mmcif,.mcif,.ent,.mol,.mol2,.sdf,.xyz,.pqr,.md,.markdown,.csv,.tsv,.py,.json,.txt,.html,.htm,.log,.png,.jpg,.jpeg,.gif,.webp,.bmp,.svg,.pdf,.xlsx,.sdresearch" onChange={e=>{load(e.target.files[0]);e.target.value=""}}/>
@@ -80,6 +84,6 @@ function Viewer(){
  {fixed&&textDoc&&<ReaderFontControls/>}
  {pack&&<div className="package"><span>{pack.title}　·　只读</span><select aria-label="研究包文件" onChange={e=>selectDoc(pack.docs[Number(e.target.value)])} key={pack.key}><option value="0">研究包说明</option>{pack.docs.slice(1).map((doc,i)=><option key={i+1} value={i+1}>{doc.name}</option>)}</select></div>}
  {err&&<p role="alert">{err}</p>}
- <article className="panel-doc">{!file.name?<button onClick={open} className="drop"><strong>拖入结构、文档或研究包</strong><span>PDB · mmCIF · CIF · SDF · MOL2 · XYZ，单个文件不超过 20 MB</span><small>仅在本机显示，不上传到模型</small></button>:raw?<pre>{file.content}</pre>:file.report?<Report key={file.name} slot={slot} snapshot={firstReport.current?file.report:{...file.report,focus:undefined}}/>:<DocumentPreview key={file.name+String(file.content?.length)+String(file.dataUrl?.length)} slot={slot} expanded={true} onExpand={()=>{}}/>}</article></main>
+ <article className="panel-doc">{!file.name?<button onClick={open} className="drop"><strong>拖入结构、文档或研究包</strong><span>PDB · mmCIF · CIF · SDF · MOL2 · XYZ，单个文件不超过 20 MB</span><small>仅在本机显示，不上传到模型</small></button>:raw?<pre>{file.content}</pre>:file.report?<Report key={file.name} slot={slot} snapshot={firstReport.current?file.report:{...file.report,focus:undefined}}/>:jsonDoc?<JsonDocument key={file.name+String(file.content?.length)} content={file.content} notice={file.jsonNotice}/>:<DocumentPreview key={file.name+String(file.content?.length)+String(file.dataUrl?.length)} slot={slot} expanded={true} onExpand={()=>{}}/>}</article></main>
 }
 createRoot(document.getElementById("root")!).render(initial.mimeType==="application/x-sd-replay" ? <Replay data={JSON.parse(initial.content)}/> : <Viewer/>);
