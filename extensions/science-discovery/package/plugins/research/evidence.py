@@ -23,6 +23,20 @@ FORMATS = {
     "mol": ("structure", "chemical/x-mdl-molfile"), "xyz": ("structure", "chemical/x-xyz"),
 }
 
+# Export limits mirror upstream packages/research-package (I2): a package
+# carries at most 100k entries, records.json is at most 64 MiB of metadata,
+# and the archive itself lives between 64 MiB and 8 GiB - 1 (a tar member
+# cannot exceed 8 GiB - 1 either, so the same ceiling bounds every member).
+RESEARCH_PACKAGE_MAX_ENTRIES = 100_000
+RESEARCH_PACKAGE_MAX_METADATA_BYTES = 64 * 1024 * 1024
+RESEARCH_PACKAGE_MIN_MAX_BYTES = 64 * 1024 * 1024
+RESEARCH_PACKAGE_MAX_MAX_BYTES = 8 * 1024 * 1024 * 1024 - 1
+TAR_MAX_ENTRY_BYTES = 8 * 1024 * 1024 * 1024 - 1
+
+
+class ResearchPackageLimitError(Exception):
+    """A package crossed a hard export limit; refuse instead of truncating."""
+
 
 def suffix(v):
     ext = (v.get("file") or "").rpartition(".")[2].lower()
@@ -489,6 +503,19 @@ def archive(state, token, *, reproduce=None):
         runEvents=[],
     )
     files["records.json"] = encode(dict(sessions=[session], artifacts=artifacts))
+    # I2: refuse rather than truncate — an importer that silently drops rows
+    # would hand the reader a package whose manifest no longer matches.
+    if len(files) + 1 > RESEARCH_PACKAGE_MAX_ENTRIES:
+        raise ResearchPackageLimitError(
+            f"研究包条目超过上限（{RESEARCH_PACKAGE_MAX_ENTRIES}）。"
+        )
+    if len(files["records.json"]) > RESEARCH_PACKAGE_MAX_METADATA_BYTES:
+        raise ResearchPackageLimitError(
+            f"研究包记录超过元数据上限（{RESEARCH_PACKAGE_MAX_METADATA_BYTES // (1024 * 1024)} MiB）。"
+        )
+    for data in files.values():
+        if len(data) > TAR_MAX_ENTRY_BYTES:
+            raise ResearchPackageLimitError("研究包单文件超过 tar 成员上限。")
     omissions = [
         "不含会话原文、外部项目文件、运行环境和完整执行轨迹。截断的版本只包含保存的片段。"
     ]
@@ -517,6 +544,12 @@ def archive(state, token, *, reproduce=None):
         )
         for p, b in files.items()
     ]
+    buf = BytesIO()
+    # I3: deterministic order — same state, same bytes. The inventory and the
+    # tar members are sorted by path, so an export is reproducible byte for
+    # byte apart from the timestamps the format itself carries.
+    ordered = {path: files[path] for path in sorted(files)}
+    inventory = sorted(inventory, key=lambda entry: entry["path"])
     manifest = dict(
         format="sciencediscovery-research-package",
         schemaVersion=1,
@@ -532,11 +565,10 @@ def archive(state, token, *, reproduce=None):
         inventory=inventory,
         omissions=omissions,
     )
-    buf = BytesIO()
     with tarfile.open(
         fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=5
     ) as tar:
-        for path, data in {"manifest.json": encode(manifest), **files}.items():
+        for path, data in {"manifest.json": encode(manifest), **ordered}.items():
             entry = tarfile.TarInfo(path)
             entry.size = len(data)
             tar.addfile(entry, BytesIO(data))

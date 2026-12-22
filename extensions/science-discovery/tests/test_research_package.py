@@ -5,9 +5,46 @@ from pathlib import Path
 import sys
 import tarfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from package.plugins.research import design, evidence, experiment, lab, recovery
+
+
+class PackageLimitConstants(unittest.TestCase):
+    """I2: export limits mirror upstream packages/research-package (SD)."""
+
+    def test_entry_metadata_and_package_limits_match_sd(self):
+        self.assertEqual(evidence.RESEARCH_PACKAGE_MAX_ENTRIES, 100_000)
+        self.assertEqual(evidence.RESEARCH_PACKAGE_MAX_METADATA_BYTES, 64 * 1024 * 1024)
+        self.assertEqual(evidence.RESEARCH_PACKAGE_MIN_MAX_BYTES, 64 * 1024 * 1024)
+        self.assertEqual(evidence.RESEARCH_PACKAGE_MAX_MAX_BYTES, 8 * 1024 * 1024 * 1024 - 1)
+        self.assertEqual(evidence.TAR_MAX_ENTRY_BYTES, 8 * 1024 * 1024 * 1024 - 1)
+
+    def test_archive_raises_over_entry_limit(self):
+        state = dict(mode="tree", active=0, branches=[dict(name="Q", notes=[])])
+        with unittest.mock.patch.object(evidence, "RESEARCH_PACKAGE_MAX_ENTRIES", 2):
+            with self.assertRaises(evidence.ResearchPackageLimitError):
+                evidence.archive(state, "session")
+
+
+class DeterministicExportTests(unittest.TestCase):
+    """I3: same state, same bytes — the export order is stable."""
+
+    def setUp(self):
+        self.state = dict(mode="tree", active=0, branches=[dict(name="Q", notes=[])])
+        for name in ("b.py", "a.md", "c.json"):
+            lab.save(self.state, name, name, source=name)
+
+    def test_tar_member_order_is_deterministic(self):
+        first = evidence.archive(self.state, "t")
+        second = evidence.archive(dict(self.state), "t")
+        names = lambda raw: [
+            m.name for m in tarfile.open(fileobj=io.BytesIO(raw)).getmembers()
+            if m.name not in ("manifest.json", "records.json", "README.md")
+        ]
+        self.assertEqual(names(first), sorted(names(first)))
+        self.assertEqual(names(first), names(second))
 
 
 def unpack(state, reproduce=None):
