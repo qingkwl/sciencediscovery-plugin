@@ -1,6 +1,6 @@
 {
   "schemaVersion":1, "package_type":"extension",
-  "package":{"id":"science.discovery.brand","version":"0.9.251","domain":"gateway"},
+  "package":{"id":"science.discovery.brand","version":"0.9.252","domain":"gateway"},
   "display":{"name":{"zh":"ScienceDiscovery 外观","en":"ScienceDiscovery branding"}},
   "extensions":[{"id":"brand","runtime":"backend","module":"extension.py"}],
   "ui":{"apiVersion":1,"items":[{"type":"web.slot.contribution","id":"brand","slot":"application.appearance"}]}
