@@ -70,8 +70,9 @@ BOUNDS = (-5.0, 5.0)
 
 #: The sandbox-side runner. Lives next to this module; resolved at import time
 #: so the path is stable across calls. The runner is mounted read-only into
-#: the sandbox via ``sandbox_command``'s ``--ro-bind / /`` (ERA's profile), so
-#: this host path is reachable inside the sandbox as-is.
+#: the sandbox: ``sandbox_command`` binds the directory of any absolute program
+#: named on its command line, so this host path is reachable inside as-is
+#: (it used to rely on the removed ``--ro-bind / /``).
 RUNNER = Path(__file__).with_name("runner.py")
 
 

@@ -127,29 +127,8 @@ def run(code):
                 "MKL_NUM_THREADS",
             )
         }
-        if cap.backend == "bwrap":
-            import sys
-
-            # Expose just the interpreter and system libraries, no home or project mount.
-            start = argv.index("--ro-bind")
-            assert argv[start + 1 : start + 3] == ["/", "/"]
-            roots = sorted(
-                {
-                    "/usr",
-                    "/lib",
-                    "/lib64",
-                    sys.base_prefix,
-                    sys.prefix,
-                    str(Path(sys.executable).resolve().parent),
-                }
-            )
-            argv[start : start + 3] = [
-                v
-                for r in roots
-                if r != "/" and Path(r).exists()
-                for v in ("--ro-bind", r, r)
-            ]
-            argv[1:1] = ["--unshare-pid", "--unshare-ipc", "--unshare-uts"]
+        # The bwrap profile already binds /usr, the interpreter's roots and
+        # --unshare-all (pid/ipc/uts included), so nothing is rewritten here.
         start = time.monotonic()
         try:
             with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:

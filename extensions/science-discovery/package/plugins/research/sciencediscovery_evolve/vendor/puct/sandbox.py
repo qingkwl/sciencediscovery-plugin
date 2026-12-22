@@ -35,12 +35,15 @@ answers start to disagree.
    writes to a scratch directory, with CPU / address-space / file-size / fd /
    process limits applied by the runner inside.
 
-   The Bubblewrap profile binds the root **read-only** rather than a handful of
-   directories: a candidate's imports live wherever the interpreter was
-   installed, and enumerating those would be a guess that fails differently on
-   every host. Reads are therefore open on both platforms; writes and the
-   network are not. That is a weaker boundary than a per-directory allowlist and
-   it is stated rather than glossed.
+   The Bubblewrap profile binds only the directories an execution needs, the
+   way the original Runner does (``executor.ts:1378-1412``): ``/usr`` (with the
+   ``/bin``, ``/lib``, ``/lib64`` symlinks), the chosen ``/proc`` shape,
+   ``/dev``, two read-only compatibility paths under ``/etc``, the
+   interpreter's own prefix and site-packages, the scratch directory, and the
+   directory of an absolute program named on the command line (the vendored
+   runner). Reads are therefore confined rather than open on the host root;
+   writes stay confined to scratch and the network is unshared. Seatbelt keeps
+   its allow-default read surface and denies writes and the network.
 
    Windows has neither backend. There a run may use the **direct** backend
    instead, and that is not a sandbox at all: the candidate runs with the user's
@@ -382,6 +385,31 @@ def _python_roots() -> List[str]:
     return sorted(root for root in roots if root and Path(root).exists())
 
 
+def _inner_read_binds(inner: Sequence[str], scratch: Path) -> List[str]:
+    """Read-only binds for any absolute program path named on the command line.
+
+    The interpreter itself is covered by :func:`_python_roots`; a script or
+    runner sitting elsewhere — the vendored ``puct``/``openevolve`` runners
+    live beside this package — is not, and was only reachable while the whole
+    root was bound. The directory is bound, not the file, because Python also
+    imports siblings next to it.
+    """
+    binds: List[str] = []
+    seen = set()
+    for argument in inner:
+        if not argument or not os.path.isabs(argument):
+            continue
+        candidate = Path(argument)
+        if not candidate.is_file():
+            continue
+        directory = candidate.resolve().parent
+        if directory == scratch or directory in seen:
+            continue
+        seen.add(directory)
+        binds.extend(("--ro-bind", str(directory), str(directory)))
+    return binds
+
+
 #: What a direct-execution candidate inherits from this process's environment.
 #:
 #: An allowlist, not ``os.environ``. The sidecar holds the control plane's
@@ -478,55 +506,68 @@ def sandbox_command(
         env.update(extra_env)
 
     if capability.backend == "bwrap":
+        # The original launch order (executor.ts:1378-1412), with system
+        # directories bound one by one instead of the old whole-root
+        # `--ro-bind / /`, and three deliberate absences recorded in D1:
+        #   * no `--seccomp 3`: this plugin ships no BPF filter (D3 G13/G14);
+        #   * no `--tmpfs /tmp`: a tmpfs over /tmp hides host paths staged
+        #     there and turns writes under /tmp into a throwaway mount outside
+        #     the scratch bind — see the note below;
+        #   * no `--new-session`: the original drops it whenever the child
+        #     leads its own process group (executor.ts:1898-1899), and every
+        #     caller here starts a new session.
         command = [
             _resolve_backend(capability.bwrap_path),
-            # A read-only root rather than a handful of binds: the candidate's
-            # imports are spread across the interpreter prefix and site-packages,
-            # and enumerating those would be a guess that fails differently on
-            # every host. Writes are still denied everywhere but the scratch
-            # bind, and the network is still unshared.
-            "--ro-bind", "/", "/",
-        ]
-        if dataset:
-            command = [command[0], "--unshare-pid"]
-            for root in ("/usr", "/lib", "/lib64", "/bin", "/etc/ld.so.cache"):
-                command.extend(("--ro-bind-try", root, root))
-        else:
-            # The fallback binds an existing /proc read-only rather than a
-            # writable --bind: the sandbox may read it, not remount it.
-            command.extend(proc_mount_arguments(capability.proc_mode))
-        command.extend([
-            "--dev", "/dev",
-            # No `--tmpfs /tmp` here, deliberately. A tmpfs over `/tmp` is a
-            # *writable* filesystem outside the scratch bind, so it breaks the
-            # only two promises this profile makes, in both directions at once.
-            # Writes: anything under `/tmp` succeeded, landing in a throwaway
-            # mount the host never sees — `tests/test_puct_sandbox.py` caught
-            # exactly that, because pytest's `tmp_path` lives under `/tmp`.
-            # Reads: it also hid every host path under `/tmp`, so a dataset
-            # staged there — again the default for anything temporary —
-            # vanished, and a candidate failed with `FileNotFoundError` on its
-            # own training data rather than on its own logic. The read-only
-            # root above already supplies `/tmp`; leaving it alone keeps reads
-            # uniformly open and writes uniformly denied. `TMPDIR` points at
-            # the scratch bind, so `tempfile` still has somewhere to go.
-            "--bind", str(scratch), str(scratch),
-            "--unshare-net",
             "--die-with-parent",
-            "--clearenv",
-        ])
+            "--unshare-all",
+            "--unshare-user",
+        ]
         if capability.disable_userns:
-            # The two travel together: bubblewrap refuses `--disable-userns`
-            # without `--unshare-user`, because "the sandbox may not create
-            # further user namespaces" is only enforceable from inside one. The
-            # control plane's probe pairs them too — that pairing is what it
-            # verified works on this host, and sending half of it here means
-            # running a profile nobody probed.
-            command.extend(("--unshare-user", "--disable-userns"))
-        for name, value in env.items():
-            command.extend(("--setenv", name, value))
+            # bubblewrap refuses `--disable-userns` without `--unshare-user`,
+            # so only the nested-userns switch is omitted when the probe found
+            # it rejected; the user namespace itself stays unshared.
+            command.append("--disable-userns")
+        command.extend(("--cap-drop", "ALL", "--ro-bind", "/usr", "/usr"))
+        command.extend((
+            "--symlink", "usr/bin", "/bin",
+            "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64",
+        ))
+        if not dataset:
+            # A fresh procfs, or a read-only bind of the existing one when the
+            # probe found `--proc` refused (never a writable --bind: the
+            # sandbox may read /proc, not remount it). Dataset candidates get
+            # no /proc at all, unchanged from 8646be6: `--unshare-all` already
+            # unshares the pid namespace, and mounting a procfs would let a
+            # candidate enumerate the processes visible to it.
+            command.extend(proc_mount_arguments(capability.proc_mode))
+        command.append("--dev")
+        command.append("/dev")
+        # Files a dynamically linked interpreter may look for (the original
+        # binds /etc/alternatives the same way). `--ro-bind-try` keeps hosts
+        # that lack one from failing the launch. Host passwd/group are NOT
+        # bound: the original synthesises a single identity instead of
+        # exposing the account database, and this plugin has no getpwuid()
+        # consumer (D3 G5).
+        for path in ("/etc/ld.so.cache", "/etc/alternatives"):
+            command.extend(("--ro-bind-try", path, path))
+        # Where this interpreter's imports live (the original's environment
+        # binds): the virtualenv, the base prefix, the executable's directory
+        # and the site-packages/stdlib directories.
         for root in _python_roots():
             command.extend(("--ro-bind-try", root, root))
+        # An absolute program named on the command line (the vendored runner)
+        # lives outside scratch and outside the interpreter prefix; the old
+        # whole-root bind made it readable, a per-directory profile has to say
+        # so explicitly.
+        command.extend(_inner_read_binds(inner, scratch))
+        command.extend([
+            "--bind", str(scratch), str(scratch),
+            "--chdir", str(scratch),
+            "--clearenv",
+        ])
+        for name, value in env.items():
+            command.extend(("--setenv", name, value))
         command.extend((sys.executable, "-I", *inner))
         return command, env
 
