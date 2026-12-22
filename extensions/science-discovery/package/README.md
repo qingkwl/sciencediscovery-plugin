@@ -1,6 +1,6 @@
-# ScienceDiscovery 0.9.244 · WorkSwarm 科研系统扩展
+# ScienceDiscovery 0.9.249 · WorkSwarm 科研系统扩展
 
-0.9.244 在声明成果的回复下显示文件名和版本。点击可在 SD 阅读器中打开当时的内容。未明确指定工具的命令优先走宿主 bash 审批。
+0.9.249 为 17 个内置技能补全 metadata.version、随包引用文件与专家技能绑定；三个新技能首次导入默认停用，0.9.248 前同名用户技能在升级时保持原状。0.9.244 在声明成果的回复下显示文件名和版本。点击可在 SD 阅读器中打开当时的内容。未明确指定工具的命令优先走宿主 bash 审批。
 
 0.9.236 新增 declare_artifact，可在当前会话登记工作区 UTF-8 文本成果，按基准版本修订并保留工具记录。登记与发送文件分别处理。委派提示按宿主可用工具生成。
 
@@ -130,11 +130,11 @@
 在扩展页上传整个 ZIP，或在 WorkSwarm 会话发送安装命令。按本机实际位置修改绝对路径。
 
 ```text
-/extension install "C:/Users/你的用户名/Downloads/ScienceDiscovery-0.9.244.zip"
+/extension install "C:/Users/你的用户名/Downloads/ScienceDiscovery-0.9.249.zip"
 /extension query science.discovery.native
 ```
 
-macOS 路径示例为 /Users/你的用户名/Downloads/ScienceDiscovery-0.9.244.zip，Linux 示例为 /home/你的用户名/Downloads/ScienceDiscovery-0.9.244.zip。安装后刷新一次，确认两个成员都为 active。如同 ID 旧版安装失败，先查看 query 结果再决定是否移除旧版。不要删除工作目录。
+macOS 路径示例为 /Users/你的用户名/Downloads/ScienceDiscovery-0.9.249.zip，Linux 示例为 /home/你的用户名/Downloads/ScienceDiscovery-0.9.249.zip。安装后刷新一次，确认两个成员都为 active。如同 ID 旧版安装失败，先查看 query 结果再决定是否移除旧版。不要删除工作目录。
 
 ## 后端环境与自检
 

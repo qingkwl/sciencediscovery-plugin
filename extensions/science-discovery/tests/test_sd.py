@@ -123,7 +123,7 @@ class LabTests(unittest.TestCase):
             self.assertIsNone(structures.selected(d, path.name))
 
     def test_manifest(self):
-        with zipfile.ZipFile(base / "ScienceDiscovery-0.9.244.zip") as z:
+        with zipfile.ZipFile(base / "ScienceDiscovery-0.9.249.zip") as z:
             self.assertIsNone(z.testzip())
             names = z.namelist()
             self.assertEqual(sum(f.endswith("/SKILL.md") for f in names), 17)

@@ -1,6 +1,6 @@
 """Check an actual exported package with two linked reports in bundled Chromium.
 
-python tests/check_report_archive.py ScienceDiscovery-0.9.244.zip file.sdresearch 12 3 1
+python tests/check_report_archive.py ScienceDiscovery-0.9.249.zip file.sdresearch 12 3 1
 The last three arguments select the report version and the two citation numbers.
 """
 from pathlib import Path
