@@ -144,7 +144,7 @@ async def reader(ops, file):
     else:
         scripts = f'<script src="{escape(mol)}"></script><script src="{escape(js)}"></script>'
     contents = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="{escape(css)}"></head>
 <body><div id="root"></div><script type="application/json" id="data" data-mol-js="{escape(inspect_js)}" data-mol-css="{escape(inspect_css)}">{payload}</script>{scripts}</body></html>"""
