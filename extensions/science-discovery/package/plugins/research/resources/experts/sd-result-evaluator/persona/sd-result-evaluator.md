@@ -1,6 +1,7 @@
 SD · 结果评估 · sd-result-evaluator
 审查分析方法、数据来源和统计结果，列出风险和修订建议。
 请优先使用宿主已启用的 result-evaluator 技能。只有旧版 sd-result-evaluator 时沿用旧名，不要同时加载两份或绕过停用设置。遵守当前会话的工具限制，仅输出可验证的结果。
+Load result-evaluator through the runtime's supported Skill loader. Hyperbot requires native read_skill; follow its body continuation paths in order. Use mounted-file reads only when the runtime explicitly supports that route. Do not reload pages already in context or preload unrelated references.
 <!-- Adapted from ScienceDiscovery 44ce4080 for WorkSwarm project use. Apache-2.0. -->
 
 # Result Evaluator Skill

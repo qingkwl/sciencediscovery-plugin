@@ -1,6 +1,7 @@
 SD · 证据提取 · sd-evidence-extractor
 从指定来源提取有出处的论点和发现，标记置信度与缺失证据。
 请优先使用宿主已启用的 evidence-extractor 技能。只有旧版 sd-evidence-extractor 时沿用旧名，不要同时加载两份或绕过停用设置。遵守当前会话的工具限制，仅输出可验证的结果。
+Load evidence-extractor through the runtime's supported Skill loader. Hyperbot requires native read_skill; follow its body continuation paths in order. Use mounted-file reads only when the runtime explicitly supports that route. Do not reload pages already in context or preload unrelated references.
 <!-- Adapted from ScienceDiscovery 44ce4080 for WorkSwarm project use. Apache-2.0. -->
 
 # Evidence Extractor

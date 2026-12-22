@@ -1,4 +1,5 @@
 """Preserve local expert identities and resolve them again when reviewing."""
+import json
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -104,3 +105,91 @@ class Experts(unittest.IsolatedAsyncioTestCase):
         from package.plugins.research.extension import review_text
         self.assertEqual(review_text("**结果**：`x**2 + y**2`"), "结果：x**2 + y**2")
         self.assertEqual(review_text("**说明**：内容", 3), "说明：…")
+
+
+EXPERT_SKILL_BINDINGS = {
+    "sd-literature-searcher": "literature-searcher",
+    "sd-evidence-extractor": "evidence-extractor",
+    "sd-code-engineer": "code-engineer",
+    "sd-result-evaluator": "result-evaluator",
+    "sd-report-writer": "report-writer",
+    "sd-assessment-screener": "assessment-screening",  # 原版别名 builtins.ts:222-224
+    "sd-creative-material-design": "creative-material-design",
+    "sd-insight-aggregator": "insight-aggregator",
+}
+
+
+class ExpertSkillBindings(unittest.TestCase):
+    def _experts_dir(self):
+        return setup_sd.PACKAGE / "resources/experts"
+
+    def test_expert_manifest_binds_skill_dirs(self):
+        for expert, skill in EXPERT_SKILL_BINDINGS.items():
+            manifest = json.loads(
+                (self._experts_dir() / expert / "manifest.json").read_text(encoding="utf-8")
+            )
+            skills = manifest.get("skills")
+            self.assertEqual(
+                skills, [{"dir": f"./skills/{skill}"}],
+                f"{expert} manifest skills 应绑定 {skill}",
+            )
+            # 模拟宿主 _build_skill_specs / _validate_manifest_import_skill_paths：
+            # dir 必须是包相对目录、解析后不越出包根、内有 SKILL.md
+            raw = skills[0]["dir"]
+            self.assertFalse(Path(raw).is_absolute(), expert + " dir 不得为绝对路径")
+            pkg_root = (self._experts_dir() / expert).resolve()
+            resolved = (pkg_root / raw).resolve()
+            self.assertTrue(
+                resolved.is_relative_to(pkg_root), expert + " dir 不得越出包根"
+            )
+            self.assertTrue(
+                (resolved / "SKILL.md").is_file(),
+                f"{expert} 绑定目录缺 SKILL.md: {resolved}",
+            )
+
+    def test_sd_sciencediscovery_stays_unbound(self):
+        manifest = json.loads(
+            (self._experts_dir() / "sd-sciencediscovery" / "manifest.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest.get("skills"), [])
+
+    def test_expert_skill_copies_match_global(self):
+        for expert, skill in EXPERT_SKILL_BINDINGS.items():
+            copy = (self._experts_dir() / expert / "skills" / skill / "SKILL.md").read_bytes()
+            global_doc = (
+                setup_sd.PACKAGE / "resources/skills" / skill / "SKILL.md"
+            ).read_bytes()
+            self.assertEqual(
+                copy, global_doc,
+                f"{expert} 包内技能副本应与全局 {skill} 同字节",
+            )
+
+    def test_expert_persona_has_loader_instruction(self):
+        research_roles = {
+            "sd-literature-searcher", "sd-evidence-extractor", "sd-code-engineer",
+            "sd-result-evaluator", "sd-report-writer",
+        }
+        for expert, skill in EXPERT_SKILL_BINDINGS.items():
+            persona = "\n".join(
+                p.read_text(encoding="utf-8")
+                for p in sorted((self._experts_dir() / expert / "persona").glob("*.md"))
+            )
+            if expert in research_roles:
+                self.assertIn(
+                    f"Load {skill} through the runtime's supported Skill loader.",
+                    persona, expert + " 缺原版 skillLoadingInstructions 指令",
+                )
+            else:
+                self.assertIn(
+                    f"Use the {skill} skill", persona, expert + " 缺 Use 指令",
+                )
+
+    def test_persona_keeps_legacy_fallback_line(self):
+        for expert, skill in EXPERT_SKILL_BINDINGS.items():
+            persona = "\n".join(
+                p.read_text(encoding="utf-8")
+                for p in sorted((self._experts_dir() / expert / "persona").glob("*.md"))
+            )
+            # 兼容句保留：旧版 sd-<name> 沿用、不绕过停用
+            self.assertIn("沿用", persona, expert + " 兼容句应保留")

@@ -13,5 +13,9 @@
   "persona": {
     "dir": "./persona"
   },
-  "skills": []
+  "skills": [
+    {
+      "dir": "./skills/code-engineer"
+    }
+  ]
 }
