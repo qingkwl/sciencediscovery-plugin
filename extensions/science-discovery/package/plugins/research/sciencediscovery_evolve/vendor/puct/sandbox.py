@@ -62,8 +62,8 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import threading
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Mapping, Dict, List, Optional, Sequence, Tuple
 
@@ -118,29 +118,160 @@ class SandboxCapability:
     #: ``"proc"`` mounts a fresh procfs; ``"bind"`` is the fallback for hosts
     #: that refuse it.
     proc_mode: str = "proc"
+    #: How the probe classified this host: ``"supported"`` (hardened sandbox
+    #: launched), ``"option-unknown"`` (pre-0.8 bubblewrap), ``"option-rejected"``
+    #: (the option is known but /proc/sys is read-only) or ``"sandbox-unusable"``
+    #: (not even the baseline launches). Empty when the capability was handed
+    #: down by the control plane rather than probed here.
+    reason: str = ""
+    #: bubblewrap's own failure line for the --disable-userns probe, kept for logs.
+    detail: str = ""
+    #: True when ``--proc`` was refused and ``proc_mode`` fell back to ``bind``.
+    proc_fallback: bool = False
+    #: bubblewrap's refusal of ``--proc``, kept for logs. Set only on fallback.
+    proc_detail: str = ""
 
     @property
     def available(self) -> bool:
         return self.backend in ("bwrap", "seatbelt", "direct")
 
 
-@lru_cache(maxsize=1)
-def _bwrap_can_start(bwrap_path: str) -> bool:
-    """Whether this bwrap can actually build a namespace, not merely exist.
+#: Probe budget. Generous: a cold bubblewrap on a loaded host is still fast.
+SANDBOX_PROBE_TIMEOUT_S = 15.0
+#: Cap on captured probe output (the original's ``maxBuffer: 1024 * 1024``).
+SANDBOX_PROBE_OUTPUT_LIMIT = 1024 * 1024
 
-    A container can carry the binary and still refuse the unshare -- a seccomp
-    filter or a missing CAP_SYS_ADMIN is enough -- and then every caller that
-    trusted ``which`` fails deep inside a candidate run with a message about
-    namespaces. Asking once here costs one process and turns that into an
-    honest "no sandbox".
+
+def proc_mount_arguments(proc_mode: str) -> List[str]:
+    """How a launch mounts ``/proc`` for the chosen mode.
+
+    ``proc_mode`` keeps the plugin's existing ``"proc"`` spelling for a fresh
+    procfs (the original calls it ``"new"``); ``"bind"`` is the weaker fallback.
     """
+    return ["--ro-bind", "/proc", "/proc"] if proc_mode == "bind" else ["--proc", "/proc"]
+
+
+def sandbox_probe_arguments(*, disable_userns: bool, proc_mode: str) -> List[str]:
+    """The smallest launch that still exercises what a real execution depends on.
+
+    ``/proc`` is part of it: whether a fresh procfs can be mounted is exactly
+    what is being detected, and the ``--disable-userns`` probe runs on whichever
+    ``/proc`` shape the product will actually use.
+    """
+    return [
+        "--unshare-all", "--unshare-user", "--die-with-parent",
+        *(["--disable-userns"] if disable_userns else []),
+        "--ro-bind", "/usr", "/usr",
+        "--symlink", "usr/bin", "/bin",
+        "--symlink", "usr/lib", "/lib",
+        "--symlink", "usr/lib64", "/lib64",
+        *proc_mount_arguments(proc_mode),
+        "/usr/bin/true",
+    ]
+
+
+def _probe_failure_detail(stderr, exc) -> str:
+    """bubblewrap reports every setup failure on stderr; its last line names the cause."""
+    if isinstance(stderr, str):
+        lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+        if lines:
+            return lines[-1]
+    text = str(exc)
+    return text
+
+
+def _run_probe(bwrap_path: str, *, disable_userns: bool, proc_mode: str,
+               timeout: float) -> Tuple[bool, str]:
+    """One real probe launch. Returns ``(ok, detail)`` where detail is the stderr
+    last line on failure (or the exception text)."""
     try:
-        return subprocess.run(
-            [bwrap_path, "--ro-bind", "/", "/", "--dev", "/dev", "true"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
-        ).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+        completed = subprocess.run(
+            [bwrap_path, *sandbox_probe_arguments(disable_userns=disable_userns, proc_mode=proc_mode)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=timeout, check=False,
+        )
+        stderr = completed.stderr.decode("utf-8", "replace")[:SANDBOX_PROBE_OUTPUT_LIMIT]
+        if completed.returncode == 0:
+            return True, ""
+        return False, _probe_failure_detail(stderr, f"exit {completed.returncode}")
+    except subprocess.TimeoutExpired as exc:
+        stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return False, _probe_failure_detail(stderr, "timed out")
+    except OSError as exc:
+        return False, _probe_failure_detail(None, exc)
+
+
+def _probe_bwrap(bwrap_path: str, timeout: float) -> SandboxCapability:
+    """The full three-step bwrap probe (``probeProcMode`` then ``probeSandboxCapability``).
+
+    Settle ``/proc`` before anything else: Docker's default readonlyPaths /
+    maskedPaths stop bubblewrap from mounting a fresh procfs. Binding the
+    existing ``/proc`` is weaker -- the sandbox then sees the container's
+    processes -- so it is only a fallback, and only when it actually launches.
+    """
+    fresh_ok, fresh_detail = _run_probe(
+        bwrap_path, disable_userns=False, proc_mode="proc", timeout=timeout,
+    )
+    if fresh_ok:
+        proc_mode, proc_fallback, proc_detail = "proc", False, ""
+    else:
+        bound_ok, _ = _run_probe(
+            bwrap_path, disable_userns=False, proc_mode="bind", timeout=timeout,
+        )
+        if not bound_ok:
+            # Neither shape works: this host builds no sandbox at all.
+            return SandboxCapability(
+                backend=None, bwrap_path=bwrap_path, reason="sandbox-unusable",
+                detail=fresh_detail, proc_fallback=False, proc_mode="proc",
+            )
+        proc_mode, proc_fallback, proc_detail = "bind", True, fresh_detail
+
+    hardened_ok, hardened_detail = _run_probe(
+        bwrap_path, disable_userns=True, proc_mode=proc_mode, timeout=timeout,
+    )
+    if hardened_ok:
+        return SandboxCapability(
+            backend="bwrap", bwrap_path=bwrap_path, disable_userns=True,
+            proc_mode=proc_mode, reason="supported", proc_fallback=proc_fallback,
+            proc_detail=proc_detail,
+        )
+    # The baseline already launched on this same /proc shape, so the only new
+    # variable is the flag itself: this failure is attributable to it.
+    reason = "option-unknown" if "unknown option" in hardened_detail.lower() else "option-rejected"
+    return SandboxCapability(
+        backend="bwrap", bwrap_path=bwrap_path, disable_userns=False,
+        proc_mode=proc_mode, reason=reason, detail=hardened_detail,
+        proc_fallback=proc_fallback, proc_detail=proc_detail,
+    )
+
+
+_probe_cache: Dict[Tuple[str, float], SandboxCapability] = {}
+_probe_cache_lock = threading.Lock()
+
+
+def _bwrap_capability(bwrap_path: str, timeout: float = SANDBOX_PROBE_TIMEOUT_S) -> SandboxCapability:
+    """Probe one bwrap binary once per process and reuse the answer."""
+    key = (bwrap_path, timeout)
+    with _probe_cache_lock:
+        cached = _probe_cache.get(key)
+    if cached is not None:
+        return cached
+    result = _probe_bwrap(bwrap_path, timeout)
+    with _probe_cache_lock:
+        _probe_cache[key] = result
+    return result
+
+
+def detect_bwrap_capability(bwrap_path: str, timeout: float = SANDBOX_PROBE_TIMEOUT_S) -> SandboxCapability:
+    """Detect and cache whether this bubblewrap can build a sandbox, and with
+    which hardening. Public entry used by both the probe and tests."""
+    return _bwrap_capability(bwrap_path, timeout)
+
+
+def reset_capability_cache() -> None:
+    """Drop cached probe results so a repaired host is observed again."""
+    with _probe_cache_lock:
+        _probe_cache.clear()
 
 
 def detect_local_capability() -> SandboxCapability:
@@ -150,8 +281,10 @@ def detect_local_capability() -> SandboxCapability:
     authority, because it knows about the container corrections.
     """
     bwrap_path = shutil.which("bwrap")
-    if bwrap_path and _bwrap_can_start(bwrap_path):
-        return SandboxCapability(backend="bwrap", bwrap_path=bwrap_path)
+    if bwrap_path:
+        cap = _bwrap_capability(bwrap_path)
+        if cap.available:
+            return cap
     if sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists():
         return SandboxCapability(backend="seatbelt")
     return SandboxCapability()
@@ -281,8 +414,9 @@ def sandbox_command(
             for root in ("/usr", "/lib", "/lib64", "/bin", "/etc/ld.so.cache"):
                 command.extend(("--ro-bind-try", root, root))
         else:
-            command.extend(("--proc", "/proc") if capability.proc_mode == "proc"
-                           else ("--bind", "/proc", "/proc"))
+            # The fallback binds an existing /proc read-only rather than a
+            # writable --bind: the sandbox may read it, not remount it.
+            command.extend(proc_mount_arguments(capability.proc_mode))
         command.extend([
             "--dev", "/dev",
             # No `--tmpfs /tmp` here, deliberately. A tmpfs over `/tmp` is a
