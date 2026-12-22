@@ -75,8 +75,19 @@ _SEATBELT_PROFILE = """(version 1)
 (deny network*)
 (deny file-write*)
 (allow file-write-data (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/zero"))
-(allow file-write* (subpath "{scratch}"))
+(allow file-write* (subpath {scratch}))
 """
+
+
+def _seatbelt_string(value: str) -> str:
+    """Escape a value embedded in a Seatbelt Scheme string literal.
+
+    Ported from the original ``seatbeltString`` (services/runner/src/
+    seatbelt.ts:19-21): backslashes double, double quotes gain a backslash,
+    and the whole result is wrapped in double quotes. Nothing else is
+    escaped — a newline is legal inside an SBPL string literal, so it stays.
+    """
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 #: Threads are capped at one because ``RLIMIT_CPU`` counts CPU seconds across
 #: all of them: an OpenBLAS that helpfully starts eight threads burns a
@@ -575,12 +586,11 @@ def sandbox_command(
     # `.resolve()` above matters: `tempfile` hands back `/var/folders/...`,
     # `/var` is a symlink to `/private/var`, and Seatbelt matches the resolved
     # path.
-    policy = _SEATBELT_PROFILE.format(scratch=str(scratch))
+    policy = _SEATBELT_PROFILE.format(scratch=_seatbelt_string(str(scratch)))
     if dataset:
-        import json
         policy += "(deny file-read-data)\n"
         for root in ["/System", "/usr", "/dev", "/Library/Frameworks", str(scratch), *_python_roots()]:
-            policy += f"(allow file-read-data (subpath {json.dumps(root, ensure_ascii=False)}))\n"
+            policy += f"(allow file-read-data (subpath {_seatbelt_string(root)}))\n"
     profile.write_text(policy, encoding="utf-8")
     command = ["/usr/bin/sandbox-exec", "-f", str(profile), sys.executable, "-I", *inner]
     return command, env if dataset else {**os.environ, **env}
