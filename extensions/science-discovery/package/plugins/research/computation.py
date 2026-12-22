@@ -105,7 +105,7 @@ del resource,sys
 
 
 def run(code):
-    from .sciencediscovery_evolve.vendor.puct.sandbox import sandbox_command
+    from .sciencediscovery_evolve.vendor.puct.sandbox import sandbox_command, writable_roots
 
     check(code)
     cap = programs.capability()
@@ -162,6 +162,7 @@ def run(code):
             truncated=len(body) > 2400,
             elapsed=round(time.monotonic() - start, 3),
             backend=cap.backend,
+            writableRoots=writable_roots(cap, path),
         )
         if file := artifacts.pdb(body):
             result["file"] = file

@@ -617,6 +617,21 @@ def _resolve_backend(path: str) -> str:
     return shutil.which(path) or path
 
 
+def writable_roots(capability: "SandboxCapability", scratch: Path) -> List[str]:
+    """The host paths a run may actually write, for the result report.
+
+    The original reports ``[workspaceMount ?? chdir, "/tmp"]`` for bwrap
+    (executor.ts:1414) because its profile mounts a tmpfs on ``/tmp``. This
+    plugin's bwrap profile deliberately binds no /tmp tmpfs (D1 四点五:
+    it would hide host paths staged under /tmp), so its writable roots are
+    exactly the scratch bind; Seatbelt's profile allows writes only on the
+    scratch subpath. A backend without isolation reports nothing.
+    """
+    if capability.backend in ("bwrap", "seatbelt"):
+        return [str(scratch)]
+    return []
+
+
 def cpu_seconds_for(timeout: float) -> int:
     """The runner's ``--cpu-seconds``. At least 2: a one-second budget is spent
     before an interpreter has finished importing pandas."""
