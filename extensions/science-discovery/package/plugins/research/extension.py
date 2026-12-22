@@ -3356,10 +3356,15 @@ def declared_versions(state, request_id):
 
 def audit_card(v, result):
     title = row(tag("快速"), text(Path(v["file"]).name, strong=True), wrap=True)
+    cancelled = v["quick_task"].get("status") == "cancelled"
+    if cancelled and (not result or result.get("task", {}).get("status") != "completed"):
+        # A cancelled check keeps its history but must not look pending; nothing was produced.
+        return card(title, muted("已取消检查。"))
     if not result:
         wait = max(0, math.ceil(v["quick_task"]["dueAt"] - time.time()))
         return row(title, muted("等待审查 · 约 1 分钟" if wait else "正在审查"),
-                   action("查看审查", "audit_" + str(v["id"]), type="text"), wrap=True)
+                   action("查看审查", "audit_" + str(v["id"]), type="text"),
+                   action("取消检查", "audit_cancel_" + str(v["id"]), type="text"), wrap=True)
     if result.get("error"):
         return card(title, muted(result["error"]))
     task = result["task"]
@@ -5174,6 +5179,27 @@ class Research:
                     state["automaticReviewEnabled"] = key == "quick_enable"
                     await recovery.put(ops, STATE, state, expected_version=snapshot.version)
                     await self.render_targets(ops, [(PANEL, "notebook")])
+                return receipt
+            if key.startswith("audit_cancel_"):
+                # Must be checked before audit_: a longer key sharing that prefix would be swallowed there.
+                target = event.event_input.target
+                owner = (target.slot_id == PANEL and target.instance_key == "notebook"
+                         and state.get("page") == "versions")
+                reply = target.slot_id == AFTER
+                vid = key[len("audit_cancel_"):]
+                if (sid and target.session_id == sid[1] and (owner or reply) and vid.isdigit()):
+                    hit = next((v for v in state.get("versions", [])
+                                if str(v["id"]) == vid and v.get("quick_task")), None)
+                    if hit is not None:
+                        quick_review.cancel(hit)
+                        await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                        # The reply of the declaring message owns the AFTER audit card.
+                        reply_key = target.instance_key if reply else (
+                            hit.get("reply_request") or hit.get("request_id") or "")
+                        targets = [(PANEL, "notebook")]
+                        if reply_key:
+                            targets.append((AFTER, reply_key))
+                        await self.render_targets(ops, targets)
                 return receipt
             if key.startswith("audit_"):
                 target = event.event_input.target

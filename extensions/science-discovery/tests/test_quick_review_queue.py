@@ -1,8 +1,11 @@
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace as NS
 from unittest import mock
+from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from package.plugins.research import quick_review as quick, lab, recovery
@@ -214,6 +217,135 @@ class QuickReviewQueue(unittest.TestCase):
         self.assertIn("检查队列", board)
         self.assertIn("r.md · 已完成", board)
         self.assertNotIn("audit_cancel_%d" % done["id"], board)
+
+    # --- I7: 审查卡上的取消按钮与 audit_cancel_ 处理分支 ---
+
+    def test_audit_card_shows_cancel_only_when_pending(self):
+        from package.plugins.research import extension
+        queued = version(1)
+        self.v = queued
+        pending = str(extension.audit_card(queued, None))
+        self.assertIn("audit_cancel_1", pending)
+        self.assertIn("audit_1", pending)
+        paused = version(2, status="paused")
+        paused["quick_task"]["dueAt"] = 1.0
+        self.assertIn("audit_cancel_2", str(extension.audit_card(paused, None)))
+        cancelled = version(3, status="cancelled")
+        cancelled["quick_task"]["cancelledAt"] = 9.0
+        board = str(extension.audit_card(cancelled, None))
+        self.assertIn("已取消检查。", board)
+        self.assertNotIn("audit_cancel_", board)
+        self.assertNotIn("audit_", board)
+        self.assertNotIn("查看审查", board)
+        data = quick.check(queued["quick_task"], "reports/test.md", "Original", set())
+        done = str(extension.audit_card(queued, data))
+        self.assertNotIn("audit_cancel_", done)
+        self.assertNotIn("查看审查", done)
+        failed = str(extension.audit_card(queued, {"task": {"status": "failed"}}))
+        self.assertNotIn("audit_cancel_", failed)
+        error = str(extension.audit_card(queued, {"error": "审查队列繁忙，请稍后刷新。"}))
+        self.assertNotIn("audit_cancel_", error)
+
+    def test_handle_checks_audit_cancel_before_audit(self):
+        from package.plugins.research import extension
+        source = Path(extension.__file__).read_text(encoding="utf-8").splitlines()
+        cancel_at = [i for i, line in enumerate(source) if 'key.startswith("audit_cancel_")' in line]
+        audit_at = [i for i, line in enumerate(source) if 'key.startswith("audit_")' in line]
+        self.assertEqual(len(cancel_at), 1)
+        self.assertEqual(len(audit_at), 1)
+        self.assertLess(cancel_at[0], audit_at[0], "audit_cancel_ 分支必须排在 audit_ 之前")
+        branch = "\n".join(source[cancel_at[0]:audit_at[0]])
+        self.assertIn("target.session_id == sid[1]", branch)
+        self.assertIn("quick_review.cancel(", branch)
+
+
+class CancelHandler(unittest.IsolatedAsyncioTestCase):
+    """Run Research.handle for audit_cancel_<version> without a host or disk."""
+
+    async def asyncSetUp(self):
+        from package.plugins.research import extension
+        self.extension = extension
+        self.host = extension.Research()
+        self.state = {"mode": "literature", "page": "versions", "active": 0,
+                      "branches": [{"name": "来源", "notes": []}],
+                      "automaticReviewEnabled": True, "versions": [version(1), version(2)]}
+        self.snapshot = NS(exists=True, version=5, value=self.state)
+
+        async def save(ref, value, expected_version):
+            self.assertEqual(expected_version, self.snapshot.version)
+            self.snapshot.value = value
+            self.snapshot.version += 1
+            return NS(is_set=True)
+
+        self.ops = NS(
+            session_context=NS(session_id="sess", metadata={"user_id": "u"}),
+            state=NS(set=save, get=AsyncMock(side_effect=lambda ref: self.snapshot)),
+            ui=NS(render=AsyncMock()),
+        )
+        self.env = mock.patch.dict(os.environ, {"SD_DISABLE_RECOVERY": "1"})
+        self.env.start()
+
+    async def asyncTearDown(self):
+        self.env.stop()
+        with quick._lock:
+            quick._pending.clear()
+            quick._jobs.clear()
+            quick._timers.clear()
+
+    def event(self, action, *, session="sess", slot=None, instance="notebook"):
+        target = NS(slot_id=slot or self.extension.PANEL, instance_key=instance,
+                    session_id=session, package_id=self.extension.PKG)
+        return NS(event_input=NS(payload={"action_id": action}, target=target))
+
+    async def click(self, action, **kw):
+        receipt = NS(accepted=True)
+        return await self.host.handle(self.event(action, **kw), self.ops,
+                                      AsyncMock(return_value=receipt)), receipt
+
+    async def test_cancel_persists_state_and_renders(self):
+        result, receipt = await self.click("audit_cancel_1")
+        self.assertIs(result, receipt)
+        one, two = self.snapshot.value["versions"]
+        self.assertEqual(one["quick_task"]["status"], "cancelled")
+        self.assertIn("cancelledAt", one["quick_task"])
+        self.assertEqual(two["quick_task"]["status"], "queued")
+        self.assertNotIn("cancelledAt", two["quick_task"])
+        rendered = [(c.args[0].target.slot_id, c.args[0].target.instance_key)
+                    for c in self.ops.ui.render.await_args_list]
+        # 队列行点击：重渲染 versions 页 + 该版本声明消息的 AFTER 回复（reply_request=r1）
+        self.assertEqual(rendered, [(self.extension.PANEL, "notebook"), (self.extension.AFTER, "r1")])
+        # 再点一次：仍成功返回，cancelledAt 不变（幂等）
+        stamp = one["quick_task"]["cancelledAt"]
+        result, receipt = await self.click("audit_cancel_1")
+        self.assertIs(result, receipt)
+        self.assertEqual(self.snapshot.value["versions"][0]["quick_task"]["cancelledAt"], stamp)
+
+    async def test_cancel_ignores_other_sessions_unknown_ids_and_plain_audit(self):
+        before = self.snapshot.version
+        result, receipt = await self.click("audit_cancel_1", session="other")
+        self.assertIs(result, receipt)
+        self.assertEqual(self.snapshot.version, before)
+        self.assertEqual(self.snapshot.value["versions"][0]["quick_task"]["status"], "queued")
+        for action in ("audit_cancel_999", "audit_cancel_x", "audit_cancel_", "audit_cancel_1_x"):
+            await self.click(action)
+        self.assertEqual(self.snapshot.version, before)
+        await self.click("audit_cancel_1", instance="reader")
+        self.assertEqual(self.snapshot.version, before)
+        # 「查看审查」audit_<id> 仍走原分支：只重渲染 AFTER，不改状态
+        self.ops.ui.render.reset_mock()
+        await self.click("audit_1", slot=self.extension.AFTER, instance="r1")
+        self.assertEqual(self.snapshot.version, before)
+        rendered = [(c.args[0].target.slot_id, c.args[0].target.instance_key)
+                    for c in self.ops.ui.render.await_args_list]
+        self.assertEqual(rendered, [(self.extension.AFTER, "r1")])
+
+    async def test_cancel_from_after_card_repaints_both_surfaces(self):
+        result, receipt = await self.click("audit_cancel_2", slot=self.extension.AFTER, instance="r9")
+        self.assertIs(result, receipt)
+        self.assertEqual(self.snapshot.value["versions"][1]["quick_task"]["status"], "cancelled")
+        rendered = [(c.args[0].target.slot_id, c.args[0].target.instance_key)
+                    for c in self.ops.ui.render.await_args_list]
+        self.assertEqual(rendered, [(self.extension.PANEL, "notebook"), (self.extension.AFTER, "r9")])
 
 
 if __name__ == "__main__":
