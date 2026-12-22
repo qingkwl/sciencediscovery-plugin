@@ -8,6 +8,42 @@ import './replay.css';
 import {scoreScale} from './scoreScale';
 
 const pct=(n:number)=>(n*100).toFixed(1).replace(/\.0$/,'')+'%';
+const num=(n:number|undefined|null)=>n==null?'未知':n.toLocaleString('en-US');
+const dur=(n:number|null|undefined)=>n==null?'未知':n<60?n.toFixed(0)+' 秒':Math.floor(n/60)+' 分 '+String(Math.round(n%60)).padStart(2,'0')+' 秒';
+// The three budget bars (K1/K3/K8): tokens, elapsed time, nodes. A missing
+// value is 「未知」— never a zero bar that reads as "free" or "instant". An
+// over-limit row is flagged red on the whole line.
+function BudgetBar({budget}:{budget:any}){
+ if(!budget)return null;
+ const rows=[
+  {label:'Token',value:budget.modelTokens,limit:budget.maxTokens,over:budget.overTokens,text:num(budget.modelTokens)+' / '+num(budget.maxTokens)},
+  {label:'耗时',value:budget.elapsedSeconds,limit:budget.timeoutSeconds,over:budget.elapsedSeconds!=null&&budget.timeoutSeconds!=null&&budget.elapsedSeconds>budget.timeoutSeconds,text:dur(budget.elapsedSeconds)+' / '+dur(budget.timeoutSeconds)},
+  {label:'节点',value:budget.nodes,limit:budget.maxNodes,over:budget.overNodes,text:num(budget.nodes)+' / '+num(budget.maxNodes)},
+ ];
+ return <div className="rp-budget">{rows.map(r=>{
+  const ratio=(r.value!=null&&r.limit)?Math.min(1,r.value/r.limit):0;
+  return <div className={'rp-budget-row'+(r.over?' is-over':'')} key={r.label}>
+   <span className="rp-budget-label">{r.label}</span>
+   <div aria-label={r.label} aria-valuemax={100} aria-valuemin={0} aria-valuenow={Math.round(ratio*100)} aria-valuetext={r.text} className="rp-budget-track" role="progressbar"><div className="rp-budget-fill" style={{width:Math.round(ratio*100)+'%'}}/></div>
+   <span className="rp-budget-value">{r.text}</span>
+  </div>})}</div>;
+}
+// The header overview (K1): best vs baseline, valid of total, generations,
+// algorithm and model tokens — "was this run worth it" before any scrolling.
+function Overview({run,program}:{run:any;program:boolean}){
+ const o=run.overview;
+ if(!o)return null;
+ const scoreText=(n:number|null|undefined)=>n==null?'未知':program?String(+n.toPrecision(9)):pct(n);
+ const delta=(o.bestScore!=null&&o.baselineScore!=null&&program)?+((o.bestScore-o.baselineScore)).toPrecision(9):null;
+ return <div className="rp-overview">
+  <div><small>最优得分</small><strong>{scoreText(o.bestScore)}</strong></div>
+  <div><small>相对基线</small><strong>{delta==null?'未知':(delta>0?'+':'')+String(delta)}</strong></div>
+  <div><small>有效 / 总数</small><strong>{num(o.validNodes)} / {num(o.totalNodes)}</strong></div>
+  <div><small>代数</small><strong>{num(o.generations)}</strong></div>
+  <div><small>算法</small><strong>{o.algorithm==='puct'?'PUCT':'OpenEvolve'}</strong></div>
+  <div><small>Token</small><strong>{num(o.modelTokens)}</strong></div>
+ </div>;
+}
 export function Replay({data}){
  const {title,run}=data, count=run.items.length;
  const goal=run.displayGoal || title;
@@ -63,7 +99,9 @@ export function Replay({data}){
  <button onClick={()=>pick(best)}>定位最优 ↗</button></div>
  {hasSource&&expanded&&<div className="rp-source"><strong>节点 {run.sourceNode} 的假设</strong><p>{run.hypothesis}</p></div>}
  {program&&<small>项目评估器 · {run.metric} · {run.direction==="minimize"?"越低越好":"越高越好"}　/　留出值仅用于最终验证</small>}
+ <Overview run={run} program={program}/>
  <div className="rp-metrics">{metrics.map(([k,v])=><div key={k}><small>{k}</small><strong>{v}</strong></div>)}</div>
+ <BudgetBar budget={run.budget}/>
  <div className="rp-controls"><button className="rp-go" onClick={()=>{if(!playing&&end===count)jump(1);play(!playing)}} disabled={count===1}>{playing?"暂停":"回放"}</button>
  <input type="range" aria-label="回放进度" min={1} max={count} value={end} onChange={e=>{play(false);jump(Number(e.target.value))}}/>
  <span>{program?end-1:end} / {program?count-1:count}</span>

@@ -271,6 +271,50 @@ async def execute(state, data, name, model):
     )
 
 
+def _replay_budget(run, job):
+    """The three-bar budget block (K1/K3/K8): tokens, elapsed time, nodes.
+
+    Missing usage reports None — the page shows 「未知」, never a zero that
+    reads as "free" or "instant". Over-limit rows are flagged for red.
+    """
+    limits = job.get("budget") or {}
+    nodes = len(job.get("nodes") or [])
+    model_tokens = job.get("modelTokens")
+    elapsed = job.get("elapsedSeconds")
+    max_tokens = limits.get("maxTokens")
+    timeout = limits.get("timeoutSeconds")
+    return dict(
+        modelTokens=model_tokens if isinstance(model_tokens, int) else None,
+        maxTokens=max_tokens,
+        elapsedSeconds=elapsed if isinstance(elapsed, (int, float)) else None,
+        timeoutSeconds=timeout,
+        nodes=nodes,
+        maxNodes=2000,
+        overTokens=(isinstance(model_tokens, int) and isinstance(max_tokens, int)
+                    and model_tokens > max_tokens),
+        overNodes=nodes > 2000,
+    )
+
+
+def _replay_overview(job, run, items):
+    """The header answers "was this run worth it" before any scrolling (K1)."""
+    scores = [n.get("score") for n in items if isinstance(n.get("score"), (int, float))]
+    best = max(scores) if scores else None
+    baseline = items[0].get("score") if items else None
+    tokens = job.get("modelTokens")
+    return dict(
+        bestScore=best,
+        baselineScore=baseline if isinstance(baseline, (int, float)) else None,
+        validNodes=len([n for n in items if n.get("score") is not None]),
+        totalNodes=len(items),
+        # Generations of candidates: the highest candidate index; the baseline
+        # at index 0 is generation zero.
+        generations=max((n.get("index", 0) for n in items), default=0),
+        algorithm=run.get("method"),
+        modelTokens=tokens if isinstance(tokens, int) else None,
+    )
+
+
 def replay(run):
     job = next(
         (x for x in run["judged"] if x["id"] == run.get("competition")),
@@ -305,4 +349,6 @@ def replay(run):
         sourceNode=(job.get("link") or {}).get("number"),
         hypothesis=(job.get("link") or {}).get("hypothesis"),
         version=job.get("version"),
+        budget=_replay_budget(run, job),
+        overview=_replay_overview(job, run, items),
     )

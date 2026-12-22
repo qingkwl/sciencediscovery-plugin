@@ -330,6 +330,11 @@ async def run(kind, payload, model, emit, stop):
 
 
 async def run_job(kind, payload, model, emit, stop):
+    # The replay budget bar needs the span the run actually took (K3). The
+    # clock starts at submission and stops at the final result.
+    import time
+
+    started = time.monotonic()
     async with transport(kind, payload) as rpc:
         key = (await submit(rpc, kind, payload))["job"]
         replies = {}
@@ -379,6 +384,7 @@ async def run_job(kind, payload, model, emit, stop):
                         if exhausted and out["result"].get("stop") != "budget_exhausted":
                             raise programs.ExperimentError("剩余预算不足，科研服务未确认预算停止状态。")
                         out["result"].update(modelTokens=reported, budget=limits)
+                        out["result"]["elapsedSeconds"] = round(time.monotonic() - started, 1)
                         if reservation is not None:
                             out["result"]["blockedReservation"] = reservation
                         if workers > 1:
