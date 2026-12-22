@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from package.plugins.research import quick_review as quick, lab, recovery
@@ -62,3 +63,79 @@ class QuickReview(unittest.TestCase):
             recovery.write(path, data)
             with self.assertRaises(ValueError):
                 quick.result(path, task)
+
+    # --- D7: 执行前复查、写盘前复查、只结算一次（调度路径 job 登记） ---
+
+    def scheduled(self, tmp):
+        """Build the registry entry a scheduled run carries and register its result path."""
+        path = Path(tmp) / "job.json"
+        job = dict(taskId=self.v["quick_task"]["id"], status="queued")
+        with quick._lock:
+            quick._pending.add(path)
+            quick._jobs[path] = job
+            quick._timers[path] = mock.Mock()
+        return path, job
+
+    def tearDown(self):
+        with quick._lock:
+            quick._pending.clear()
+            quick._jobs.clear()
+            quick._timers.clear()
+
+    def test_run_skips_when_cancelled_before_start(self):
+        self.admit()
+        with tempfile.TemporaryDirectory() as tmp:
+            path, job = self.scheduled(tmp)
+            job["status"] = "cancelled"
+            with mock.patch.object(quick, "check") as check:
+                quick._run(path, self.v["quick_task"], "test.md", self.v["text"], set(), job=job)
+            self.assertEqual(check.call_count, 0)
+            self.assertFalse(path.exists())
+            self.assertIsNone(quick.result(path, self.v["quick_task"]))
+
+    def test_run_does_not_overwrite_when_cancelled_during_check(self):
+        self.admit()
+        with tempfile.TemporaryDirectory() as tmp:
+            path, job = self.scheduled(tmp)
+            real = quick.check
+
+            def slow(task, filename, body, resolved):
+                job["status"] = "cancelled"
+                return real(task, filename, body, resolved)
+
+            with mock.patch.object(quick, "check", side_effect=slow):
+                quick._run(path, self.v["quick_task"], "test.md", self.v["text"], set(), job=job)
+            self.assertEqual(job["status"], "cancelled")
+            self.assertFalse(path.exists())
+            self.assertIsNone(quick.result(path, self.v["quick_task"]))
+
+    def test_run_settles_once_and_cleans_registry(self):
+        self.admit()
+        task = self.v["quick_task"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path, job = self.scheduled(tmp)
+            quick._run(path, task, "test.md", self.v["text"], set(), job=job)
+            data = quick.result(path, task)
+            self.assertEqual(data["task"]["status"], "completed")
+            self.assertEqual(job["status"], "completed")
+            with quick._lock:
+                self.assertNotIn(path, quick._pending)
+                self.assertNotIn(path, quick._jobs)
+                self.assertNotIn(path, quick._timers)
+            review_ids = data["task"]["reviewIds"]
+            with mock.patch.object(quick, "check") as check:
+                quick._run(path, task, "test.md", self.v["text"], set(), job=job)
+            self.assertEqual(check.call_count, 0)
+            self.assertEqual(quick.result(path, task)["task"]["reviewIds"], review_ids)
+
+    def test_direct_run_without_job_keeps_legacy_behaviour(self):
+        self.admit()
+        task = self.v["quick_task"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.json"
+            quick._run(path, task, "test.md", self.v["text"], set())
+            data = quick.result(path, task)
+            self.assertEqual(data["task"]["status"], "completed")
+            self.assertEqual(data["task"]["reviewIds"], [data["review"]["id"]])
+            with quick._lock:
+                self.assertNotIn(path, quick._pending)

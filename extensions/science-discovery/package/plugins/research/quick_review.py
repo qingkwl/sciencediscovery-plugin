@@ -12,6 +12,10 @@ from . import lab, recovery, report_refs
 QUIET = 60
 _lock = threading.Lock()
 _pending = set()
+# Scheduled runs only: path -> Timer, and path -> {"taskId", "status"} shared with the runner.
+# A cancelled job keeps its entry until the timer thread exits, so a late wake-up is refused.
+_timers = {}
+_jobs = {}
 
 
 def receipt(turn, call_id, text):
@@ -100,18 +104,34 @@ def result(path, task):
     return data
 
 
-def _run(path, task, filename, body, resolved):
+def _run(path, task, filename, body, resolved, job=None):
+    """Settle one scheduled job at most once. `job` is None only for direct replay callers."""
     try:
+        if job is not None:
+            with _lock:
+                if path not in _pending or job.get("status") != "queued":
+                    return
         try:
-            data = check(task, filename, body, resolved)
-        except Exception:
-            data = dict(task=dict(task, status="failed", finishedAt=time.time()))
-        recovery.write(path, data)
+            try:
+                data = check(task, filename, body, resolved)
+            except Exception:
+                data = dict(task=dict(task, status="failed", finishedAt=time.time()))
+            if job is not None:
+                with _lock:
+                    if job.get("status") != "queued" or result(path, task):
+                        return
+                    job["status"] = data["task"]["status"]
+                    recovery.write(path, data)
+            else:
+                recovery.write(path, data)
+        finally:
+            with _lock:
+                _pending.discard(path)
+                if job is not None:
+                    _timers.pop(path, None)
+                    _jobs.pop(path, None)
     except (OSError, ValueError):
         logging.getLogger(__name__).warning("Quick review could not be saved")
-    finally:
-        with _lock:
-            _pending.discard(path)
 
 
 def schedule(ops, ref, state, v):
@@ -127,17 +147,26 @@ def schedule(ops, ref, state, v):
             saved = result(path, task)
             if saved:
                 return saved
+            status = task.get("status", "queued")
+            if status != "queued":
+                # Cancelled or paused: never arm a timer again (including after a restart).
+                return
             if len(_pending) >= 32:
                 return dict(error="审查队列繁忙，请稍后刷新。")
             resolved = {r["label"] for r in report_refs.cited(state, v)}
+            job = {"taskId": task["id"], "status": "queued"}
             timer = threading.Timer(max(0, task["dueAt"] - time.time()), _run,
-                                    (path, dict(task), v["file"], v["text"], resolved))
+                                    (path, dict(task), v["file"], v["text"], resolved, job))
             timer.daemon = True
             _pending.add(path)
+            _jobs[path] = job
+            _timers[path] = timer
             try:
                 timer.start()
             except RuntimeError:
                 _pending.discard(path)
+                _jobs.pop(path, None)
+                _timers.pop(path, None)
                 raise
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         return dict(error="快速审查记录不可用，请检查本地存储。")
