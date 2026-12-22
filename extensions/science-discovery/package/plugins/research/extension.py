@@ -206,6 +206,12 @@ def default_values(saved):
     for key, lo, hi in (("depth", 1, 20), ("budget", 2, 10000)):
         if isinstance(saved.get(key), int) and not isinstance(saved[key], bool) and lo <= saved[key] <= hi:
             keep[key] = saved[key]
+    # token 上限与原版 G2 一致：≥1 的整数；None 表示未保存该字段
+    if saved.get("maxTokens") is None:
+        pass
+    elif (isinstance(saved.get("maxTokens"), int) and not isinstance(saved["maxTokens"], bool)
+          and saved["maxTokens"] >= 1):
+        keep["maxTokens"] = saved["maxTokens"]
     return keep
 
 
@@ -222,6 +228,8 @@ def save_defaults(values):
         if key in ("template", "direction", "width", "depth", "budget"):
             if key not in clean:
                 return None
+    if "maxTokens" in values and values["maxTokens"] is not None and "maxTokens" not in clean:
+        return None
     return clean
 
 
@@ -2247,6 +2255,16 @@ def tree_settings(s):
                     for x in sorted({2, 5, 10, 20, 50, 100, 200, 500, 1000, c["budget"]})
                 },
             ),
+            opt(
+                "maxTokens",
+                "token 上限",
+                dict(
+                    [("0", "不设上限")]
+                    + [(str(x), f"{x:,}") for x in sorted(
+                        {10000, 50000, 100000, 500000} | ({c["maxTokens"]} if c["maxTokens"] else set())
+                    )]
+                ),
+            ),
             wrap=True,
         ),
         row(
@@ -2256,7 +2274,10 @@ def tree_settings(s):
         ),
         *([row(
             action("确认参数，发送后运行", "it_arm"),
-            muted(f"仅下一条 /idea-tree · 最多 {ideas.effective_settings(c)['maxRounds']} 轮 · 每轮最多 48 次模型请求"),
+            muted(
+                f"仅下一条 /idea-tree · 最多 {ideas.effective_settings(c)['maxRounds']} 轮 · 每轮最多 48 次模型请求"
+                + (f" · token 上限 {c['maxTokens']:,}" if c.get("maxTokens") else "")
+            ),
             wrap=True,
         )] if fresh_tree(s) else [muted("强度越高，探索的方向越多，用时和模型消耗也越多。")]),
         gap="sm",
@@ -3650,11 +3671,16 @@ def update(state, key, value):
         state.pop("tree_submission", None)
         state["it_edit"] = not state.get("it_edit")
         return True
-    if key in ("it_depth", "it_budget", "it_template", "it_width", "it_direction"):
+    if key in ("it_depth", "it_budget", "it_template", "it_width", "it_direction", "it_maxTokens"):
         if state.get("mode") != "tree" or current.get("research") or state.get("idea_live"):
             return False
         if key == "it_width" and value == "0":
             return False
+        if key == "it_maxTokens":
+            # 「0」= 不设上限；其余档位是十进制 token 数
+            state["study_nonce"] = state.get("study_nonce", 0) + 1
+            state["maxTokens"] = None if value == "0" else int(value)
+            return True
         state["study_nonce"] = state.get("study_nonce", 0) + 1
         key = key[3:]
     if key.startswith("cite_"):

@@ -65,13 +65,14 @@ _PARAM = re.compile(
     r"|(?:评分方向[ ：:=为]*)?(?P<direction>最大化|最小化)"
     r"|(?:最大)?深度[ ：:=为]*(?P<depth>\d{1,5})层?"
     r"|(?:最大)?节点(?:数量|数|上限)?[ ：:=为]*(?P<budget>\d{1,5})个?"
+    r"|token\s*(?:上限|预算)[ ：:=为]*(?P<maxTokens>\d{1,10}|不设上限|不设|留空)"
 )
 
 
 def params(s, q):
     prefix = _PARAM_PREFIX.match(q)
     if not prefix and not re.match(
-        r"(?:探索强度|最大深度|最大节点|评分方向|研究模板|探索模式|深度\s*\d|节点上限)", q
+        r"(?:探索强度|最大深度|最大节点|评分方向|研究模板|探索模式|深度\s*\d|节点上限|token\s*(?:上限|预算))", q
     ):
         return None
     body = q[prefix.end():] if prefix else q
@@ -89,6 +90,14 @@ def params(s, q):
             key, value = "width", next(k for k, v in LEVEL.items() if v == value)
         elif key == "direction":
             value = "maximize" if value == "最大化" else "minimize"
+        elif key == "maxTokens":
+            # 「不设上限」清回 None；数字必须 ≥1（对齐原版 G2 范围）
+            if value in ("不设上限", "不设", "留空"):
+                value = None
+            else:
+                value = int(value)
+                if value < 1:
+                    return "参数未修改。token 上限应为 ≥1 的整数，或发送「token 上限 不设」。"
         elif key in ("depth", "budget"):
             value = int(value)
             title, lo, hi = ("最大深度", 1, 20) if key == "depth" else ("最大节点数", 2, MAX_NODES)
@@ -107,9 +116,12 @@ def params(s, q):
     c = ideas.config(s)
     direction = "最大化" if c["direction"] == "maximize" else "最小化"
     next_step = ("点「启动研究」运行一轮。" if ideas.plan(s) else "接下来请输入研究问题。")
+    tokens = (
+        f"，token 上限 {c['maxTokens']:,}" if c.get("maxTokens") is not None else ""
+    )
     return (
         f"已设置研究树。{c['template']} · {LEVEL.get(c['width'], '手动')} · {direction}，"
-        f"深度 {c['depth']}，最多 {c['budget']} 个节点。{next_step}"
+        f"深度 {c['depth']}，最多 {c['budget']} 个节点{tokens}。{next_step}"
     )
 
 

@@ -158,6 +158,7 @@ def effective_settings(c):
         maxNodes=c["budget"],
         maxDepth=c["depth"],
         scoreDirection=c["direction"],
+        maxTokens=c.get("maxTokens"),
     )
     return apply_intensity(opts.model_dump(), level)
 
