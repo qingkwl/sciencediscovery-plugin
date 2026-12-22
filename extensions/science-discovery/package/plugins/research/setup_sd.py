@@ -135,9 +135,16 @@ async def host_selection(names):
     return False
 
 
+# Mirrors the original DEFAULT_DISABLED_BUNDLED_SKILL_IDS
+# (bundled-skills.ts:26-28): imported but disabled on first install. Existing
+# or reused entries are never touched (user choices are preserved).
+DISABLED_BY_DEFAULT = ("creative-material-design", "assessment-screening", "insight-aggregator")
+
+
 async def import_skills(rpc, directory, catalog, results):
     reused = results["reused"] = {}
     disabled = results["disabledSkills"] = []
+    disabled_by_default = results.setdefault("disabledByDefault", [])
     for item, existing in skill_plan(directory, catalog):
         if existing:
             results["skipped"].append(item.name)
@@ -149,7 +156,21 @@ async def import_skills(rpc, directory, catalog, results):
             reply = await rpc(
                 "skills.import_local", dict(path=str(item.resolve()), force=False)
             )
-            results["skills" if reply.get("success") else "failed"].append(item.name)
+            if not reply.get("success"):
+                results["failed"].append(item.name)
+                continue
+            results["skills"].append(item.name)
+            if item.name in DISABLED_BY_DEFAULT:
+                try:
+                    toggle = await rpc(
+                        "skills.toggle", dict(name=item.name, enabled=False)
+                    )
+                except ValueError:
+                    toggle = {}
+                if toggle.get("success"):
+                    disabled_by_default.append(item.name)
+                else:
+                    results["failed"].append(item.name)
         except ValueError:
             results["failed"].append(item.name)
 
@@ -291,6 +312,7 @@ async def import_resources():
             "skipped": [],
             "failed": [],
             "inactive": [],
+            "disabledByDefault": [],
         }
         results["checks"] = {}
         for name in (*SERVERS, SERVER):

@@ -1196,6 +1196,11 @@ def view(slot, state, image_url=None, files=None, preview=None):
                 resources.append(muted(f"沿用 {legacy} 个旧版技能，保留原名与设置。"))
             if status.get("disabledSkills"):
                 resources.append(muted("保持停用 · " + "、".join(status["disabledSkills"])))
+            if status.get("disabledByDefault"):
+                resources.append(muted(
+                    "默认停用 " + str(len(status["disabledByDefault"])) + " 项 · "
+                    + "、".join(status["disabledByDefault"]) + "（与原版一致，可在宿主技能面板启用）"
+                ))
         experts = state.get("_expert_status")
         if experts is None:
             resources.append(muted("暂时无法读取专家状态，请刷新或打开左侧「专家」查看。"))

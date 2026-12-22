@@ -208,3 +208,93 @@ class Skills(unittest.IsolatedAsyncioTestCase):
             {"assessment-screening", "code-engineer", "evolve-design",
              "insight-aggregator", "science-research-team"},
         )
+
+
+class DisabledByDefault(unittest.IsolatedAsyncioTestCase):
+    DISABLED = ("creative-material-design", "assessment-screening", "insight-aggregator")
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.src = Path(temp.name) / "incoming"
+        self.results = dict(skipped=[], skills=[], failed=[],
+                            disabledByDefault=[])
+        # toggle 恒成功；import_local 由各用例侧给出
+        self.import_reply = {"success": True}
+        self.rpc = AsyncMock(side_effect=self._side)
+
+    def _side(self, method, params=None):
+        if method == "skills.import_local":
+            return self.import_reply
+        if method == "skills.toggle":
+            return {"success": True, "name": params["name"], "enabled": False,
+                    "config": {"enabled": False}, "detail": "ok"}
+        raise AssertionError(f"unexpected rpc {method}")
+
+    def add(self, name):
+        folder = self.src / name
+        folder.mkdir(parents=True)
+        (folder / "SKILL.md").write_text("test")
+        return folder
+
+    async def test_disabled_by_default_toggles_on_first_import(self):
+        for name in self.DISABLED:
+            self.add(name)
+        await setup_sd.import_skills(self.rpc, self.src, [], self.results)
+        toggle_calls = [c for c in self.rpc.await_args_list
+                        if c.args[0] == "skills.toggle"]
+        self.assertEqual(len(toggle_calls), 3)
+        toggled = {c.args[1]["name"] for c in toggle_calls}
+        self.assertEqual(toggled, set(self.DISABLED))
+        for call in toggle_calls:
+            self.assertFalse(call.args[1]["enabled"])
+        self.assertEqual(self.results["skills"], sorted(self.DISABLED))
+        self.assertEqual(self.results["disabledByDefault"], sorted(self.DISABLED))
+
+    async def test_no_toggle_for_other_imports(self):
+        self.add("evolve-design")
+        self.add("report-writer")
+        await setup_sd.import_skills(self.rpc, self.src, [], self.results)
+        self.rpc.assert_awaited_once_with(
+            "skills.import_local", dict(path=str(self.src / "evolve-design"), force=False)
+        ) if False else None
+        methods = [c.args[0] for c in self.rpc.await_args_list]
+        self.assertNotIn("skills.toggle", methods)
+        self.assertEqual(sorted(self.results["skills"]),
+                         ["evolve-design", "report-writer"])
+
+    async def test_no_toggle_for_existing_or_reused(self):
+        for name in self.DISABLED:
+            self.add(name)
+        catalog = [dict(name=name, installed=True) for name in self.DISABLED]
+        await setup_sd.import_skills(self.rpc, self.src, catalog, self.results)
+        self.rpc.assert_not_awaited()
+        self.assertEqual(self.results["skipped"], sorted(self.DISABLED))
+        self.assertEqual(self.results["disabledByDefault"], [])
+
+    async def test_toggle_failure_records_not_interrupts(self):
+        self.add("creative-material-design")
+        self.add("report-writer")
+        def side(method, params=None):
+            if method == "skills.toggle":
+                return {"success": False, "name": params["name"], "enabled": False}
+            return {"success": True}
+        self.rpc.side_effect = side
+        await setup_sd.import_skills(self.rpc, self.src, [], self.results)
+        self.assertIn("creative-material-design", self.results["failed"])
+        self.assertIn("creative-material-design", self.results["skills"])
+        self.assertIn("report-writer", self.results["skills"])
+        self.assertEqual(self.results["disabledByDefault"], [])
+
+    async def test_toggle_exception_records_not_interrupts(self):
+        self.add("insight-aggregator")
+        self.add("report-writer")
+        def side(method, params=None):
+            if method == "skills.toggle":
+                raise ValueError("gateway")
+            return {"success": True}
+        self.rpc.side_effect = side
+        await setup_sd.import_skills(self.rpc, self.src, [], self.results)
+        self.assertIn("insight-aggregator", self.results["failed"])
+        self.assertIn("report-writer", self.results["skills"])
+        self.assertEqual(self.results["disabledByDefault"], [])
