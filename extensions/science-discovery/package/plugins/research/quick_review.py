@@ -197,3 +197,45 @@ def cancel(version, path=None):
                 timer.cancel()
             _pending.discard(key)
     return task
+
+
+_LABELS = {"queued": "等待审查", "paused": "已暂停", "cancelled": "已取消",
+           "completed": "已完成", "failed": "未得出结论"}
+
+
+def list_jobs(state, results=None):
+    """Quick checks of this session in due order. A settled result outranks the stored state."""
+    items = []
+    for v in state.get("versions", []):
+        task = v.get("quick_task")
+        if not isinstance(task, dict):
+            continue
+        data = (results or {}).get(v["id"])
+        saved = data.get("task", {}) if isinstance(data, dict) else {}
+        status = task.get("status", "queued")
+        if status not in ("cancelled", "paused") and saved.get("status") in ("completed", "failed"):
+            status = saved["status"]
+        items.append(dict(
+            id=task["id"], versionId=v["id"], file=v.get("file") or "",
+            reviewLevel="quick", status=status, label=_LABELS[status],
+            dueAt=task.get("dueAt"), createdAt=task.get("createdAt"),
+            finishedAt=saved.get("finishedAt"),
+            decision=(data.get("review") or {}).get("decision") if status == "completed" else None,
+        ))
+    return sorted(items, key=lambda item: (item["dueAt"], item["id"]))
+
+
+def stored(ops, ref, state):
+    """Durable results of this session's quick checks, keyed by version id. Never raises."""
+    found = {}
+    for v in state.get("versions", []):
+        task = v.get("quick_task")
+        if not isinstance(task, dict):
+            continue
+        try:
+            data = result(location(ops, ref, task), task)
+        except (OSError, ValueError):
+            continue
+        if data:
+            found[v["id"]] = data
+    return found

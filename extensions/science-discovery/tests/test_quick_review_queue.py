@@ -116,6 +116,105 @@ class QuickReviewQueue(unittest.TestCase):
         self.assertIsNone(quick.cancel({"id": 999}))
         self.assertIsNone(quick.cancel(None))
 
+    # --- A8: 队列列表与 versions 页「检查队列」卡 ---
+
+    def test_list_jobs_sorted_and_all_states(self):
+        queued = version(1, name="reports/a.md")
+        paused = version(2, name="reports/b.md", status="paused")
+        cancelled = version(3, name="reports/c.md", status="cancelled")
+        done = version(4, name="reports/d.md")
+        failed = version(5, name="reports/e.md")
+        state = {"versions": [done, cancelled, failed, paused, queued]}
+        results = {
+            done["id"]: quick.check(done["quick_task"], "reports/d.md", done["text"], set()),
+            failed["id"]: dict(task=dict(failed["quick_task"], status="failed", finishedAt=2000.5)),
+        }
+        jobs = quick.list_jobs(state, results)
+        self.assertEqual([j["versionId"] for j in jobs], [1, 2, 3, 4, 5])
+        self.assertEqual([j["status"] for j in jobs],
+                         ["queued", "paused", "cancelled", "completed", "failed"])
+        self.assertEqual([j["label"] for j in jobs],
+                         ["等待审查", "已暂停", "已取消", "已完成", "未得出结论"])
+        for job in jobs:
+            self.assertEqual(job["reviewLevel"], "quick")
+            self.assertEqual(job["id"], ("%032x" % job["versionId"]))
+            self.assertEqual(job["dueAt"], 1060.0 + job["versionId"])
+        self.assertEqual(jobs[0]["finishedAt"], None)
+        self.assertEqual(jobs[0]["decision"], None)
+        self.assertEqual(jobs[3]["decision"], results[4]["review"]["decision"])
+        self.assertEqual(jobs[3]["finishedAt"], results[4]["task"]["finishedAt"])
+        self.assertEqual(jobs[4]["finishedAt"], 2000.5)
+        self.assertEqual(jobs[4]["decision"], None)
+        self.assertEqual(jobs[1]["file"], "reports/b.md")
+        # 结果文件说了算：state 还是 queued、但结果已 completed 的按 completed 显示
+        stale = {"versions": [version(6)]}
+        self.assertEqual(quick.list_jobs(stale, {6: results[4]})[0]["status"], "completed")
+        # 取消优先于结果文件
+        both = {"versions": [dict(version(7, status="cancelled"))]}
+        self.assertEqual(quick.list_jobs(both, {7: results[4]})[0]["status"], "cancelled")
+        # 没有 quick_task 的版本不进队列
+        self.assertEqual(quick.list_jobs({"versions": [dict(id=9, file="x.md")]}, None), [])
+
+    def test_list_jobs_tie_breaks_by_id(self):
+        first = version(1, name="reports/a.md")
+        second = version(2, name="reports/b.md")
+        first["quick_task"].update(id="b" * 32, dueAt=1000.0)
+        second["quick_task"].update(id="a" * 32, dueAt=1000.0)
+        jobs = quick.list_jobs({"versions": [first, second]})
+        self.assertEqual([j["versionId"] for j in jobs], [2, 1])
+
+    def versions_state(self):
+        state = {"mode": "literature", "page": "versions", "active": 0,
+                 "branches": [{"name": "来源", "notes": []}], "automaticReviewEnabled": True}
+        lab.save(state, "t1", "body one", collect=False)
+        v = state["versions"][-1]
+        v.update(file="reports/r.md", origin="llm_declared", reply_request="r1")
+        v["quick_task"] = dict(
+            id="a" * 32, toolCallId="abc", artifactVersionId="version-%d" % v["id"],
+            artifactContentHash=v["sha"], sourceRunId="r1", reviewLevel="quick",
+            origin="artifact_registered", status="queued", createdAt=1.0, dueAt=1061.0, reviewIds=[])
+        return state, v
+
+    def test_versions_page_shows_queue_card(self):
+        from package.plugins.research import extension
+        state, waiting = self.versions_state()
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(quick, "location", return_value=Path(tmp) / "none.json"):
+            board = str(extension.view(extension.PANEL, state))
+        self.assertIn("检查队列", board)
+        self.assertIn("r.md · 等待审查", board)
+        self.assertIn("audit_cancel_%d" % waiting["id"], board)
+        # 队列卡排在版本卡之前（control 之后马上是队列）
+        self.assertLess(board.find("检查队列"), board.find("选择版本"))
+        # 已取消的记录留在队列里作为历史，只显示状态，不给取消按钮
+        waiting["quick_task"].update(status="cancelled", cancelledAt=2.0)
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(quick, "location", return_value=Path(tmp) / "none.json"):
+            board = str(extension.view(extension.PANEL, state))
+        self.assertIn("检查队列", board)
+        self.assertIn("r.md · 已取消", board)
+        self.assertNotIn("audit_cancel_%d" % waiting["id"], board)
+        # 会话里没有任何 quick_task 时不画「检查队列」卡（页面与现在一致）
+        empty = {"mode": "literature", "page": "versions", "active": 0,
+                 "branches": [{"name": "来源", "notes": []}], "automaticReviewEnabled": True}
+        lab.save(empty, "t1", "body one", collect=False)
+        self.assertNotIn("检查队列", str(extension.view(extension.PANEL, empty)))
+
+    def test_versions_page_card_shows_settled_result(self):
+        from package.plugins.research import extension
+        state, done = self.versions_state()
+        data = quick.check(done["quick_task"], "reports/r.md", "body one", set())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "done.json"
+            recovery.write(path, data)
+            with mock.patch.object(quick, "location", return_value=path):
+                results = quick.stored(None, None, state)
+            board = str(extension.view(extension.PANEL, state, results=results))
+        self.assertEqual(results[done["id"]]["task"]["status"], "completed")
+        self.assertIn("检查队列", board)
+        self.assertIn("r.md · 已完成", board)
+        self.assertNotIn("audit_cancel_%d" % done["id"], board)
+
 
 if __name__ == "__main__":
     unittest.main()
