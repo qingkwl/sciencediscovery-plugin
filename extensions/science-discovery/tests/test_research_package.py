@@ -303,6 +303,48 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(evidence.resolve_max_bytes(), 64 * mib)
 
 
+    def test_refusal_never_prints_limit_as_exceeded_size(self):
+        import re
+        from package.plugins.research import evidence
+        mib = 1024 * 1024
+        limit_bytes = 64 * mib
+        for over in (1, 512 * 1024, mib - 1):
+            message = evidence.research_package_metadata_too_large_message(limit_bytes + over, True)
+            shown = re.search(r"将写出 (\d+) MiB", message)
+            limit = re.search(r"不能超过 (\d+) MiB", message)
+            self.assertIsNotNone(shown, message)
+            self.assertIsNotNone(limit, message)
+            self.assertGreater(int(shown.group(1)), int(limit.group(1)), message)
+
+    def test_metadata_refusal_does_not_mention_full_trajectory(self):
+        from package.plugins.research import evidence
+        mib = 1024 * 1024
+        neutral = evidence.research_package_metadata_too_large_message(64 * mib + 1)
+        self.assertIn("缩小选择范围", neutral)
+        self.assertNotIn("完整轨迹", neutral)
+        with_trajectory = evidence.research_package_metadata_too_large_message(64 * mib + 1, True)
+        self.assertIn("完整轨迹", with_trajectory)
+
+    def test_refusal_messages_name_limits_without_over_value(self):
+        from unittest.mock import patch
+        from package.plugins.research import evidence
+        self.assertEqual(evidence.RESEARCH_PACKAGE_MAX_ENTRIES, 100_000)
+        self.assertEqual(evidence.RESEARCH_PACKAGE_MAX_FILE_BYTES, 32 * 1024 ** 3)
+        self.assertEqual(evidence.RESEARCH_PACKAGE_MAX_METADATA_BYTES, 64 * 1024 ** 2)
+        self.assertEqual(evidence.RESEARCH_PACKAGE_DEFAULT_MAX_BYTES, 5 * 1024 ** 3)
+        self.assertIn("5 GiB", evidence.research_package_too_large_message())
+        self.assertIn("100000", evidence.research_package_entries_too_large_message())
+        self.assertIn("32 GiB", evidence.research_package_file_too_large_message())
+        self.assertIn("64 MiB", evidence.research_package_metadata_too_large_message(64 * 1024 ** 2 + 1))
+        with patch.object(evidence, "RESEARCH_PACKAGE_MAX_ENTRIES", 2), \
+             patch.object(evidence.tarfile, "open") as opened:
+            with self.assertRaises(ValueError) as caught:
+                evidence.archive(self.state, "session")
+            opened.assert_not_called()
+        self.assertIn("2", str(caught.exception))
+        self.assertNotIn("5", str(caught.exception))
+
+
 class ProjectPackage(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         from types import SimpleNamespace

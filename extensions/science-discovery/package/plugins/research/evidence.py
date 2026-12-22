@@ -49,6 +49,50 @@ def resolve_max_bytes(raw=None):
     return requested
 
 
+def _mebibytes(n):
+    """Rounded up, never truncated: a display that rounds down can print the
+    limit as the size it exceeded (index.ts:98)."""
+    return f"{(n + MIB - 1) // MIB} MiB"
+
+
+def _size_label(n):
+    """Human label: whole GiB as GiB, otherwise rounded-up MiB."""
+    if n % (1024 * MIB) == 0:
+        return f"{n // (1024 * MIB)} GiB"
+    return _mebibytes(n)
+
+
+def research_package_too_large_message(max_bytes=None):
+    """Over the archive byte cap (index.ts:81-89 RESEARCH_PACKAGE_TOO_LARGE)."""
+    limit = RESEARCH_PACKAGE_DEFAULT_MAX_BYTES if max_bytes is None else max_bytes
+    return (f"研究包超过归档大小上限 {_size_label(limit)}，"
+            "请减少导出的版本或缩小选择范围后重试。")
+
+
+def research_package_metadata_too_large_message(records_bytes, requested_full_trajectory=False):
+    """records.json over the metadata bound. The remedy follows what the caller
+    actually asked for: the plugin export has no full-trajectory switch, so the
+    neutral sentence is used unless the flag is set explicitly
+    (index.ts:101-110; index.test.ts:416-427)."""
+    cause = (f"研究包说明 records.json 不能超过 {_mebibytes(RESEARCH_PACKAGE_MAX_METADATA_BYTES)}"
+             f"（本次选择将写出 {_mebibytes(records_bytes)}），"
+             "因为同一版本的阅读器会整条读取该条目。")
+    if requested_full_trajectory:
+        return cause + "请关闭完整轨迹后重新导出，或缩小选择范围（更少的版本或更小的导出级别）后重试。"
+    return cause + "请缩小选择范围（更少的版本或更小的导出级别）后重试。"
+
+
+def research_package_entries_too_large_message():
+    """Over the entry ceiling (index.ts:495)."""
+    return (f"研究包条目数超过上限 {RESEARCH_PACKAGE_MAX_ENTRIES}，"
+            "请缩小选择范围后重新导出。")
+
+
+def research_package_file_too_large_message():
+    """One object over the single-file bound (index.ts:463)."""
+    return f"研究包中的单个文件不能超过 {_size_label(RESEARCH_PACKAGE_MAX_FILE_BYTES)}。"
+
+
 def _padded_size(size):
     """One tar block plus the payload, rounded up: the size the archive charges
     (index.ts:247 paddedSize)."""
@@ -60,18 +104,18 @@ def _check_limits(files, manifest_bytes, max_bytes):
     Returns nothing; raises ValueError with a user-facing message."""
     entries = len(files) + 1  # manifest.json is written next to files
     if entries > RESEARCH_PACKAGE_MAX_ENTRIES:
-        raise ValueError("Research package exceeds the entry limit")
+        raise ValueError(research_package_entries_too_large_message())
     records_bytes = len(files["records.json"])
     if records_bytes > RESEARCH_PACKAGE_MAX_METADATA_BYTES:
-        raise ValueError("Research package metadata entry is too large")
+        raise ValueError(research_package_metadata_too_large_message(records_bytes))
     for data in files.values():
         if len(data) > RESEARCH_PACKAGE_MAX_FILE_BYTES:
-            raise ValueError("Package object exceeds the size limit")
+            raise ValueError(research_package_file_too_large_message())
     total = TAR_BLOCK * 2 + sum(
         _padded_size(size) for size in [len(manifest_bytes), *(len(d) for d in files.values())]
     )
     if total > max_bytes:
-        raise ValueError("Research package exceeds the archive size limit")
+        raise ValueError(research_package_too_large_message(max_bytes))
 
 
 # Restrict exported extensions to passive formats the Desktop and plugin
