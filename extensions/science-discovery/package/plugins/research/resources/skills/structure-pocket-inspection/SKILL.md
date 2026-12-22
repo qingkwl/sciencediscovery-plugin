@@ -2,6 +2,8 @@
 name: structure-pocket-inspection
 display_name: 结构文件信息
 description: 核对公开结构文件的元数据。
+metadata:
+  version: 1.0.0
 ---
 
 # 结构文件信息

@@ -3,6 +3,8 @@ name: computation-reviewer
 display_name: 数值复核
 description_zh: 逐项检查数值、单位、样本量和统计范围与证据是否一致。
 description: Check whether numeric claims marked with Evidence aliases in an Artifact agree with the linked Evidence content and context.
+metadata:
+  version: 1.0.0
 ---
 
 <!-- Adapted from ScienceDiscovery 44ce4080 for WorkSwarm project use. Apache-2.0. -->

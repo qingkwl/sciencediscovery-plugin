@@ -2,6 +2,8 @@
 name: skill-creator
 display_name: 技能编写
 description: 按用户要求起草可复用的技能文档。
+metadata:
+  version: 1.3.0
 ---
 
 # 技能编写

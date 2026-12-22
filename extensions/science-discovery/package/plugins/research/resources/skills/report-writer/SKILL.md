@@ -3,6 +3,8 @@ name: report-writer
 display_name: 研究报告撰写
 description_zh: 根据已有材料撰写报告，说明证据之间的联系、矛盾和空白。
 description: Synthesize supplied domain summaries into a report in the requested format. Surface cross-domain connections and contradictions; do not research, analyze, evaluate results or resolve contradictions.
+metadata:
+  version: 1.0.0
 ---
 
 <!-- Adapted from ScienceDiscovery 44ce4080 for WorkSwarm project use. Apache-2.0. -->

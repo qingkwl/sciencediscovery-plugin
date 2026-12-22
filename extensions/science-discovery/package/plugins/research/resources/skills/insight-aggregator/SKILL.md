@@ -2,6 +2,8 @@
 name: insight-aggregator
 display_name: 研究洞察汇总
 description: 合并来自不同研究分支的发现。
+metadata:
+  version: 1.0.0
 ---
 
 # 研究洞察汇总

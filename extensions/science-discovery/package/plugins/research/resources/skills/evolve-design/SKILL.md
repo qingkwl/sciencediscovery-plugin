@@ -2,6 +2,8 @@
 name: evolve-design
 display_name: 程序演进实验
 description: 在 WorkSwarm 主对话中定义可测目标、试跑基线、确认预算并查看 Evolve 搜索结果。
+metadata:
+  version: 1.1.0
 ---
 
 # Evolve 实验设计

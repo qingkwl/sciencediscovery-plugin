@@ -2,6 +2,8 @@
 name: science-research-team
 display_name: 科研任务统筹
 description: 协调检索、抽取、复核和撰写阶段。
+metadata:
+  version: 1.1.0
 ---
 
 # 科研任务统筹

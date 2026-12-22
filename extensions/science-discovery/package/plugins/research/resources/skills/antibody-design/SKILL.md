@@ -2,6 +2,8 @@
 name: antibody-design
 display_name: 抗体文献题录
 description: 仅整理已提供的抗体相关文献题录。
+metadata:
+  version: 1.0.0
 ---
 
 # 抗体文献题录

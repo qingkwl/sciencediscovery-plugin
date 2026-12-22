@@ -3,6 +3,8 @@ name: citation-reviewer
 display_name: 引用核验
 description_zh: 核对文献标识、作者和年份，判断引用的原文能否支持报告中的具体结论。
 description: Verify cited paper identity and decide whether claims in an Artifact are supported by their linked Evidence using a governed source snapshot.
+metadata:
+  version: 1.0.0
 ---
 
 <!-- Adapted from ScienceDiscovery 44ce4080 for WorkSwarm project use. Apache-2.0. -->

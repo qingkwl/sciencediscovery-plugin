@@ -1,10 +1,40 @@
 """Host resources take precedence over the bundled fallback."""
+import re
 import tempfile
 from pathlib import Path
 import unittest
 from unittest.mock import AsyncMock
 
 from package.plugins.research import setup_sd, composer
+
+BUILT_IN_VERSIONS = {
+    "antibody-design": "1.0.0",
+    "assessment-screening": "1.0.0",
+    "code-engineer": "1.0.0",
+    "computation-reviewer": "1.0.0",
+    "citation-reviewer": "1.0.0",
+    "creative-material-design": "1.0.0",
+    "evidence-extractor": "1.0.0",
+    "evolve-design": "1.1.0",
+    "idea-tree-team": "4.0.0",
+    "insight-aggregator": "1.0.0",
+    "life-science-evidence-brief": "1.3.0",
+    "literature-searcher": "1.0.0",
+    "report-writer": "1.0.0",
+    "result-evaluator": "1.0.0",
+    "science-research-team": "1.1.0",
+    "skill-creator": "1.3.0",
+    "structure-pocket-inspection": "1.0.0",
+}
+
+
+def frontmatter(text):
+    match = re.match(r"^---\n(.*?)\n---\n", text, re.DOTALL)
+    return match.group(1) if match else ""
+
+
+def skill_docs():
+    return list((setup_sd.PACKAGE / "resources/skills").glob("*/SKILL.md"))
 
 
 class Skills(unittest.IsolatedAsyncioTestCase):
@@ -68,6 +98,44 @@ class Skills(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(doc.parent.name.startswith("sd-"))
             self.assertIn("name: " + doc.parent.name + "\n", doc.read_text())
             self.assertNotIn("display_name: SD ·", doc.read_text())
+
+    def test_builtin_skill_versions_match_builtins(self):
+        docs = skill_docs()
+        self.assertEqual(len(docs), 17)
+        for doc in docs:
+            name = doc.parent.name
+            fm = frontmatter(doc.read_text())
+            match = re.search(r"^metadata:\s*\n\s+version:\s*(\S+)\s*$", fm, re.MULTILINE)
+            self.assertIsNotNone(
+                match, f"{name} frontmatter 缺 metadata.version"
+            )
+            self.assertEqual(
+                match.group(1), BUILT_IN_VERSIONS[name],
+                f"{name} metadata.version 应与原版 BUILT_IN_VERSIONS 一致",
+            )
+
+    def test_skill_md_frontmatter_shapes_valid(self):
+        for doc in skill_docs():
+            text = doc.read_text()
+            fm = frontmatter(text)
+            self.assertTrue(fm, f"{doc.parent.name} 缺 frontmatter")
+            self.assertIn("name: " + doc.parent.name + "\n", fm)
+            for key in ("display_name", "description", "metadata"):
+                self.assertIn(key + ":", fm)
+            self.assertEqual(fm.count("metadata:"), 1)
+            # body 仍存在且 frontmatter 与正文由 --- 分隔
+            self.assertGreater(len(text.split("---", 2)), 2)
+
+    def test_version_frontmatter_keeps_native_body(self):
+        name = "report-writer"
+        entry = setup_sd.PACKAGE / "resources/skills" / name
+        text = (entry / "SKILL.md").read_text()
+        body = text.split("---", 2)[-1].strip()
+        origin = setup_sd.PACKAGE.parents[2] / "0.9.244/plugins/research/resources/skills" / name
+        row = dict(name=name, installed=True, enabled=True, source="local",
+                   origin=str(origin), content=text.split("---", 2)[-1].strip())
+        self.assertTrue(setup_sd.native_skill(name, row))
+        self.assertFalse(setup_sd.native_skill(name, dict(row, content="My own report")))
 
     def test_pre_208_evolve_body_requires_sd_origin_and_exact_content(self):
         name = "evolve-design"

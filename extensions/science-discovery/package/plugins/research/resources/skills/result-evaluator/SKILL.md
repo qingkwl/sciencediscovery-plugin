@@ -3,6 +3,8 @@ name: result-evaluator
 display_name: 结果评估
 description_zh: 审查分析方法、数据来源和统计结果，列出风险和修订建议。
 description: Audit supplied analysis results, source reliability and statistical methods; score quality and recommend accept or revise. Use for result evaluation, not performing analysis or modifying results.
+metadata:
+  version: 1.0.0
 ---
 
 <!-- Adapted from ScienceDiscovery 44ce4080 for WorkSwarm project use. Apache-2.0. -->

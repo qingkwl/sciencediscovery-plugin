@@ -3,6 +3,8 @@ name: evidence-extractor
 display_name: 证据提取
 description_zh: 从指定来源提取有出处的论点和发现，标记置信度与缺失证据。
 description: Extract cited claims, findings and confidence labels from supplied source lists. Use for source-grounded evidence packages, including partial results; not search, deduplication, report writing, final synthesis or coordination.
+metadata:
+  version: 1.0.0
 ---
 
 <!-- Adapted from ScienceDiscovery 44ce4080 for WorkSwarm project use. Apache-2.0. -->

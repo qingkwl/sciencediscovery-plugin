@@ -3,6 +3,8 @@ name: literature-searcher
 display_name: 文献检索
 description_zh: 使用已授权的 MCP 连接器查找学术文献，核对来源并去重。
 description: Retrieve verified academic sources through session literature-search MCPs. Use for deduplicated literature JSON and coverage notes before evidence extraction; not full-text reading, evidence extraction, report writing or coordination.
+metadata:
+  version: 1.0.0
 ---
 
 <!-- Adapted from ScienceDiscovery 44ce4080 for WorkSwarm project use. Apache-2.0. -->

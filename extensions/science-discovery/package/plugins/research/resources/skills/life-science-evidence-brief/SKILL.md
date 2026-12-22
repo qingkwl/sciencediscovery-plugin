@@ -2,6 +2,8 @@
 name: life-science-evidence-brief
 display_name: 公开文献证据摘要
 description: 核对给定公开文献的引文和证据等级。
+metadata:
+  version: 1.3.0
 ---
 
 # 公开文献证据摘要

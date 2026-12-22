@@ -2,6 +2,8 @@
 name: creative-material-design
 display_name: 材料构想评议
 description: 评议给定材料方案中的工程约束和假设。
+metadata:
+  version: 1.0.0
 ---
 
 # 材料构想评议

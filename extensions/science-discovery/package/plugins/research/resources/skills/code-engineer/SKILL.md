@@ -2,6 +2,8 @@
 name: code-engineer
 display_name: 科研代码审阅
 description: 审阅数据处理代码和可复现性。
+metadata:
+  version: 1.0.0
 ---
 
 # 科研代码审阅

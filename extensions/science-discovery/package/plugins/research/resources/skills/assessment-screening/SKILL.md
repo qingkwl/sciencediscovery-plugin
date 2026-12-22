@@ -2,6 +2,8 @@
 name: assessment-screening
 display_name: 方案筛选
 description: 按给定标准比较候选方案。
+metadata:
+  version: 1.0.0
 ---
 
 # 方案筛选
