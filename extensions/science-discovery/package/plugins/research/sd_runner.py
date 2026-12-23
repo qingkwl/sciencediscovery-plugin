@@ -151,8 +151,8 @@ def dispatch(b, command, operation):
 
 EXEC_FIELDS = ("executionId commandPreview commandDigest workspaceKey session agentId "
                "background queuedAt acceptedAt submissionDigest phase state outcome finishedAt "
-               "observedAt timeoutMs").split()
-TERMINAL = ("completed", "failed", "cancelled", "unknown")
+               "observedAt timeoutMs note").split()
+TERMINAL = ("completed", "failed", "cancelled")
 
 
 def command_digest(command):
@@ -276,6 +276,51 @@ def logs(b, execution_id, cursor=0):
     if not isinstance(data.get("chunks"), list) or "nextCursor" not in data:
         raise ValueError("invalid logs response")
     return data
+
+
+def reconcile(b):
+    """Restart reconciliation: query-only, never resubmit.
+
+    - terminal state settles the record (outcome/finishedAt written);
+    - unknown stays pending with an explicit do-not-resubmit note;
+    - running keeps pending and refreshes observedAt;
+    - Runner unreachable keeps the record pending (no exception out).
+    Idempotent: settled records are not re-queried.
+    """
+    records = load_records(b.session)
+    changed = False
+    for record in records:
+        if record.get("phase") == "settled":
+            continue
+        try:
+            view = status(b, record["executionId"])
+        except (OSError, ValueError, http.client.HTTPException):
+            changed = True  # keep pending; observedAt untouched on failure
+            continue
+        state = view.get("state")
+        if state in TERMINAL:
+            if state == "cancelled":
+                record.update(state="cancelled", phase="settled",
+                              finishedAt=view.get("finishedAt"), observedAt=None)
+            else:
+                record.update(state=state, phase="settled", outcome=view.get("outcome"),
+                              finishedAt=view.get("finishedAt"), observedAt=None)
+            changed = True
+        elif state == "unknown":
+            record.update(state="unknown", note="状态未验证，不重放，等 Runner 恢复后用 execution_status 查询。")
+            changed = True
+        else:
+            record.update(state=state, observedAt=datetime.now(timezone.utc).isoformat())
+            changed = True
+    if changed:
+        path = records_path(b.session)
+        if path:
+            from . import recovery
+            try:
+                recovery.write(path, records)
+            except (ValueError, OSError):
+                pass
+    return records
 
 
 @dataclass

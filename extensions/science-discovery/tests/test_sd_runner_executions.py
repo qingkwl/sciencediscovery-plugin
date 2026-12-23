@@ -148,6 +148,105 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
                 runner.logs(self.b, "e9", 0)
             self.assertIn("EXECUTION_NOT_FOUND", str(ctx.exception))
 
+    # ---------- 提交 4：reconcile 对账（G9/J5/J6/J7） ----------
+    def test_reconcile_settles_terminal_keeps_unknown_never_resubmits(self):
+        """G9/J5/J6/J7：终态结算、unknown 保持、Runner 不可达保持 pending、绝不重发 POST。"""
+        # 造三条受理记录：terminal(pending→completed)、unknown、running
+        base = dict(workspaceKey=self.b.session, session=self.b.session, agentId="desktop",
+                    background=True, commandPreview="c", commandDigest=runner.command_digest("c"),
+                    queuedAt="2026-12-23T00:00:00Z", acceptedAt="2026-12-23T00:00:01Z",
+                    submissionDigest=None, phase="pending")
+        records = [dict(base, executionId="t1", state="queued"),
+                   dict(base, executionId="u1", state="queued"),
+                   dict(base, executionId="r1", state="queued")]
+        recovery.write(runner.records_path(self.b.session), records)
+
+        def reply(route):
+            eid = route.split("/shell-executions/")[1].split("?")[0]
+            if eid == "t1":
+                return dict(executionId="t1", state="completed", outcome="success", finishedAt="2026-12-23T00:10:00Z")
+            if eid == "u1":
+                return dict(executionId="u1", state="unknown")
+            return dict(executionId="r1", state="running")
+
+        posts = []
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            def fake_request(method, route, content=None, headers=None):
+                posts.append((method, route))
+                return None
+            Conn.return_value.request.side_effect = fake_request
+            Conn.return_value.getresponse.return_value.read = lambda n=65536: b"{}"
+            # 用 status 层面 mock：每条 GET 的响应按 eid 返回
+            responses = {}
+            orig_request = runner.request
+
+            def status_mock(b, route, payload=None):
+                if payload is None:
+                    data = reply(route)
+                    return data, 200
+                return orig_request(b, route, payload)
+
+            with patch.object(runner, "request", side_effect=status_mock):
+                summary = runner.reconcile(self.b)
+            # 对账只发 GET，绝无 POST
+            self.assertTrue(all(m == "GET" for m, _ in posts))
+        saved = runner.load_records(self.b.session)
+        by_id = {r["executionId"]: r for r in saved}
+        # 终态结算：pending→settled，带 outcome/finishedAt
+        self.assertEqual(by_id["t1"]["phase"], "settled")
+        self.assertEqual(by_id["t1"]["state"], "completed")
+        self.assertEqual(by_id["t1"]["outcome"], "success")
+        self.assertEqual(by_id["t1"]["finishedAt"], "2026-12-23T00:10:00Z")
+        # unknown 保持：pending + state=unknown + 不重放标注
+        self.assertEqual(by_id["u1"]["phase"], "pending")
+        self.assertEqual(by_id["u1"]["state"], "unknown")
+        self.assertIn("不重放", by_id["u1"].get("note", ""))
+        # running：保持 pending，更新观察时间
+        self.assertEqual(by_id["r1"]["phase"], "pending")
+        self.assertEqual(by_id["r1"]["state"], "running")
+        self.assertTrue(by_id["r1"].get("observedAt"))
+        # 幂等：再对账一次，settled 条目（t1）不再查询，pending 条目照常刷新
+        queried = []
+        def status_probe(b, execution_id):
+            queried.append(execution_id)
+            return dict(executionId=execution_id, state="running")
+        with patch.object(runner, "status", side_effect=status_probe):
+            runner.reconcile(self.b)
+        self.assertNotIn("t1", queried)
+        self.assertIn("u1", queried)
+        self.assertIn("r1", queried)
+
+    def test_reconcile_does_not_revive_cancelled(self):
+        """J7：取消后读到 cancelled 即结算，不复活。"""
+        records = [dict(executionId="c1", state="queued", phase="pending",
+                        workspaceKey=self.b.session, session=self.b.session, agentId="desktop",
+                        background=True, commandPreview="c", commandDigest="d",
+                        queuedAt=None, acceptedAt=None, submissionDigest=None)]
+        recovery.write(runner.records_path(self.b.session), records)
+
+        def status_mock(b, route, payload=None):
+            if payload is None:
+                return dict(executionId="c1", state="cancelled", finishedAt="2026-12-23T00:05:00Z"), 200
+            return dict(), 200
+
+        with patch.object(runner, "request", side_effect=status_mock):
+            runner.reconcile(self.b)
+        saved = runner.load_records(self.b.session)
+        self.assertEqual(saved[0]["phase"], "settled")
+        self.assertEqual(saved[0]["state"], "cancelled")
+        # Runner 不可达：保持 pending，不抛异常
+        with patch.object(runner, "request", side_effect=OSError("connection refused")):
+            summary = runner.reconcile(self.b)
+        saved = runner.load_records(self.b.session)
+        self.assertEqual(saved[0]["phase"], "settled")  # settled 条目不再动
+        # 造一条 pending 再验不可达
+        recovery.write(runner.records_path(self.b.session), [
+            dict(saved[0], phase="pending", state="running")])
+        with patch.object(runner, "request", side_effect=OSError("connection refused")):
+            summary = runner.reconcile(self.b)
+        saved = runner.load_records(self.b.session)
+        self.assertEqual(saved[0]["phase"], "pending")
+
 
 if __name__ == "__main__":
     unittest.main()
