@@ -6785,6 +6785,11 @@ class Research:
             if data.get("passive") and not data.get("artifacts"):
                 if data.get("resume_request"):
                     await self.repaint(ops, dict(request=data["resume_request"]))
+                elif (data.get("runner_target") and data.get("request_id")
+                      and sd_runner.load_records((self.sid(ops) or ("", ""))[1])):
+                    # Bound sessions are passive, but their managed executions
+                    # still need the AFTER activity card (J8/J12).
+                    await self.render_targets(ops, [(AFTER, data["request_id"])])
                 return result
         else:
             data = None
