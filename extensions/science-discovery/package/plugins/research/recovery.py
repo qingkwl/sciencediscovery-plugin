@@ -279,6 +279,32 @@ async def capture(ops, ref):
     return {"revision": str(snap.version), "value": value}
 
 
+async def snapshot_or_get(ops, turn_or_state, ref, *, reader=None):
+    """Read ``ref`` preferring this turn's snapshot, else re-read the host.
+
+    Readers share one field table (``READER_FIELDS`` / :func:`view`): when the
+    current turn already captured the session state together with its host
+    version, tools and prompts read that snapshot instead of the live store.
+    A missing or unversioned snapshot falls back to :func:`get`.  ``reader``
+    limits the returned value to that reader's view for read-only callers.
+    """
+    turn = turn_or_state if isinstance(turn_or_state, dict) else None
+    if (
+        turn is not None
+        and getattr(ref, "scope", "") == "session"
+        and isinstance(turn.get("state"), dict)
+        and type(turn.get("state_version")) is int
+    ):
+        value = _json_clone(turn["state"])
+        if reader:
+            value = view(value, reader)
+        return StateSnapshot(True, value, turn["state_version"])
+    snap = await get(ops, ref)
+    if reader and isinstance(snap.value, dict):
+        return StateSnapshot(snap.exists, view(snap.value, reader), snap.version)
+    return snap
+
+
 async def put(ops, ref, value, *, expected_version):
     if getattr(ref, "scope", "") == "session" and isinstance(value, dict):
         value["schemaVersion"] = SCHEMA_VERSION

@@ -772,3 +772,99 @@ class ReaderViews(unittest.IsolatedAsyncioTestCase):
         self.assertIn("SD_RESEARCH", body)
         self.assertIn("prompt", [call.args[1] for call in view.call_args_list])
         self.assertNotIn("SECRET-NOTE", body)
+
+
+class StateReads(unittest.IsolatedAsyncioTestCase):
+    def state(self):
+        return dict(
+            schemaVersion=1, mode="tree", active=0, page="tree", reader="@memory",
+            branches=[{"name": "Q", "notes": ["SECRET-NOTE"]}], versions=[],
+            design={"id": "d1", "kind": "text", "status": "design", "step": 0},
+            pending={"grant": True}, mcp="mcp_x",
+        )
+
+    async def test_snapshot_or_get_prefers_the_versioned_turn_snapshot(self):
+        state = self.state()
+        turn = dict(state=state, state_version=7)
+        ops = NS(session_context=NS(session_id="state-reads", metadata={}),
+                 state=NS(get=AsyncMock(side_effect=AssertionError("live read")),
+                          set=AsyncMock()))
+        snap = await recovery.snapshot_or_get(ops, turn, ui.STATE)
+        self.assertEqual((snap.exists, snap.version), (True, 7))
+        self.assertEqual(snap.value, state)
+        snap.value["mode"] = "off"
+        snap.value["branches"][0]["notes"].append("changed")
+        self.assertEqual(turn["state"]["mode"], "tree")
+        self.assertEqual(turn["state"]["branches"][0]["notes"], ["SECRET-NOTE"])
+
+        prompt = await recovery.snapshot_or_get(ops, turn, ui.STATE, reader="prompt")
+        self.assertNotIn("pending", prompt.value)
+        self.assertNotIn("reader", prompt.value)
+        tool = await recovery.snapshot_or_get(ops, turn, ui.STATE, reader="tool")
+        self.assertIn("mcp", tool.value)
+        self.assertNotIn("pending", tool.value)
+        ops.state.get.assert_not_awaited()
+
+    async def test_snapshot_or_get_falls_back_to_get_without_a_versioned_snapshot(self):
+        live = StateSnapshot(True, {"mode": "tree", "pending": {"x": 1}}, 4)
+        ops = NS(session_context=NS(session_id="state-reads", metadata={}),
+                 state=NS(get=AsyncMock(return_value=live), set=AsyncMock()))
+        state = self.state()
+        absent = (None, {}, dict(state=state), dict(state_version=7),
+                  dict(state=state, state_version="7"))
+        for turn in absent:
+            snap = await recovery.snapshot_or_get(ops, turn, ui.STATE)
+            self.assertEqual((snap.exists, snap.version), (True, 4))
+            self.assertEqual(snap.value, {"mode": "tree", "pending": {"x": 1}})
+        snap = await recovery.snapshot_or_get(ops, state, ui.STATE)
+        self.assertEqual(snap.version, 4)
+        ref = ui.graph_setting(ops)
+        snap = await recovery.snapshot_or_get(ops, dict(state=state, state_version=7), ref)
+        self.assertEqual(snap.version, 4)
+        self.assertEqual(ops.state.get.await_count, len(absent) + 2)
+        with patch.object(recovery, "view", wraps=recovery.view) as view:
+            snap = await recovery.snapshot_or_get(
+                ops, dict(state=state, state_version="7"), ui.STATE, reader="tool")
+        self.assertNotIn("pending", snap.value)
+        self.assertEqual([call.args[1] for call in view.call_args_list], ["tool"])
+
+    async def test_source_claims_read_state_through_snapshot_or_get(self):
+        from package.plugins.research import source_claims
+
+        state = self.state()
+        turn = dict(user_query="查图谱", request_id="req", state=state, state_version=7)
+        host = NS(sid=lambda ops: ("id", "state-reads"),
+                  inflight={("id", "state-reads"): turn})
+        calls = []
+
+        async def get(ref):
+            calls.append(ref)
+            if getattr(ref, "scope", "") == "application":
+                return StateSnapshot(False, None, 0)
+            raise AssertionError("session state must come from the turn snapshot")
+
+        ops = NS(session_context=NS(session_id="state-reads", metadata={"user_id": "id"}),
+                 state=NS(get=get, set=AsyncMock()))
+        with patch.object(source_claims, "uploads", AsyncMock(return_value={})), \
+                patch.object(recovery, "snapshot_or_get", wraps=recovery.snapshot_or_get) as read:
+            result = await source_claims.invoke(host, ops, turn, "query_graph", {"query": ""})
+        self.assertEqual(result, {"error": "invalid_query"})
+        read.assert_awaited_once()
+        self.assertEqual(read.await_args.args[1:], (turn, ui.STATE))
+        self.assertEqual(len(calls), 1)
+
+    async def test_agent_tools_read_state_through_snapshot_or_get(self):
+        from package.plugins.research import agent_tools
+
+        state = self.state()
+        turn = dict(user_query="停止实验", request_id="req", state=state, state_version=5)
+        host = ui.Research()
+        ops = NS(session_context=NS(session_id="state-reads", metadata={"user_id": "id"}))
+        host.inflight[host.sid(ops)] = turn
+        ops.state = NS(get=AsyncMock(side_effect=AssertionError("live read")),
+                       set=AsyncMock())
+        with patch.object(recovery, "snapshot_or_get", wraps=recovery.snapshot_or_get) as read:
+            result = await agent_tools.invoke(host, ops, "stop_evolve_run", {"runId": "other"})
+        self.assertEqual(result, {"status": "not_found"})
+        read.assert_awaited_once()
+        self.assertEqual(read.await_args.args[1:], (turn, ui.STATE))
