@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
+import gzip
 import json
 import logging
 import os
@@ -512,7 +513,7 @@ def reference_lists(history):
             yield "references/" + prefix + ".csl.json", items, label
 
 
-def archive(state, token, *, reproduce=None):
+def archive(state, token, *, reproduce=None, created_at=None):
     title = export_title(state, reproduce)
     sid = "session-" + token
     project = "project-" + token
@@ -588,7 +589,7 @@ def archive(state, token, *, reproduce=None):
             )
     # Importing workspace rows alone does not make them visible in the
     # Desktop artifact panel. Keep bytes in the original content store.
-    created = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    created = created_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
     for row in workspace:
         path = row["path"]
         if path in reference_labels:
@@ -666,11 +667,14 @@ def archive(state, token, *, reproduce=None):
     )
     manifest_bytes = encode(manifest)
     _check_limits(files, manifest_bytes, resolve_max_bytes())
-    with tarfile.open(
-        fileobj=buf, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=5
-    ) as tar:
-        for path, data in {"manifest.json": manifest_bytes, **ordered}.items():
-            entry = tarfile.TarInfo(path)
-            entry.size = len(data)
-            tar.addfile(entry, BytesIO(data))
+    # Pin the gzip header mtime so the archive bytes do not depend on the
+    # wall clock once createdAt is fixed.
+    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=5, mtime=0) as gz:
+        with tarfile.open(
+            fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT
+        ) as tar:
+            for path, data in {"manifest.json": manifest_bytes, **ordered}.items():
+                entry = tarfile.TarInfo(path)
+                entry.size = len(data)
+                tar.addfile(entry, BytesIO(data))
     return buf.getvalue()

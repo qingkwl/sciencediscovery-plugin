@@ -357,6 +357,26 @@ class PackageTests(unittest.TestCase):
         self.assertEqual(producer["plugin"], "science.discovery.native")
         self.assertEqual(evidence.PACKAGE_VERSION, manifest)
 
+    def test_archive_is_deterministic_with_fixed_created_at(self):
+        first = evidence.archive(
+            self.state, "deterministic", created_at="2026-01-01T00:00:00+00:00"
+        )
+        second = evidence.archive(
+            self.state, "deterministic", created_at="2026-01-01T00:00:00+00:00"
+        )
+        self.assertEqual(first, second)
+        with tarfile.open(fileobj=io.BytesIO(first)) as archive:
+            manifest = json.load(archive.extractfile("manifest.json"))
+        self.assertEqual(manifest["createdAt"], "2026-01-01T00:00:00+00:00")
+
+    def test_archive_default_created_at_is_current(self):
+        raw = evidence.archive(self.state, "default-time")
+        with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
+            manifest = json.load(archive.extractfile("manifest.json"))
+        self.assertRegex(
+            manifest["createdAt"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+00:00$"
+        )
+
 
 class ProjectPackage(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
