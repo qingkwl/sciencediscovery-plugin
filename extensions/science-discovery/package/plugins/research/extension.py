@@ -4333,20 +4333,15 @@ class Research:
                         )
                     )
             return await next_handler(event)
-        if (
-            req.package_id in ("", PKG)
-            and req.slot_id == PANEL
-            and req.instance_key in ("", "reader")
-            and req.session_id
-        ):
-            await self.open_reader(ops, RenderTarget(req.session_id, PANEL, PKG, "reader"))
-        if (
-            req.package_id in ("", PKG)
-            and req.instance_key in ("", SLOTS[req.slot_id])
-            and req.session_id
-        ):
-            target = RenderTarget(req.session_id, req.slot_id, PKG, SLOTS[req.slot_id])
-            await ops.ui.render(UiRenderInput(target))
+        if req.package_id in ("", PKG) and req.session_id:
+            if req.slot_id == PANEL and req.instance_key == "reader":
+                await self.open_reader(
+                    ops, RenderTarget(req.session_id, PANEL, PKG, "reader")
+                )
+                return await next_handler(event)
+            if req.instance_key in ("", SLOTS[req.slot_id]):
+                target = RenderTarget(req.session_id, req.slot_id, PKG, SLOTS[req.slot_id])
+                await ops.ui.render(UiRenderInput(target))
         return await next_handler(event)
 
     GRAPH_DELAYS = (1, 2, 4, 8)
