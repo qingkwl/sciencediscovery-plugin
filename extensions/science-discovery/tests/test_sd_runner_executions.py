@@ -388,6 +388,30 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
         # 空记录 → None（不渲染空卡）
         self.assertIsNone(extension.executions_card([]))
 
+    # ---------- 提交 8：超时参数化（J10） ----------
+    def test_submit_timeout_passthrough(self):
+        """J10：execution_timeout_ms 透传到 payload、0=不限。"""
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(status=202, read=lambda n=65536: json.dumps(
+                dict(executionId="t9", state="queued")).encode())
+            runner.submit(self.b, "t9", "long-job", background=True, execution_timeout_ms=600000)
+            payload = json.loads(Conn.return_value.request.call_args.args[2])
+            self.assertEqual(payload["executionTimeoutMs"], 600000)
+        # 0 = 不限（透传 0，Runner 端取部署与请求较严值）
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(status=202, read=lambda n=65536: json.dumps(
+                dict(executionId="t10", state="queued")).encode())
+            runner.submit(self.b, "t10", "unbounded", background=True, execution_timeout_ms=0)
+            payload = json.loads(Conn.return_value.request.call_args.args[2])
+            self.assertEqual(payload["executionTimeoutMs"], 0)
+        # 不传 → payload 不带该字段（Runner 端用部署默认）
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(status=202, read=lambda n=65536: json.dumps(
+                dict(executionId="t11", state="queued")).encode())
+            runner.submit(self.b, "t11", "default", background=True)
+            payload = json.loads(Conn.return_value.request.call_args.args[2])
+            self.assertNotIn("executionTimeoutMs", payload)
+
 
 def _walk(node):
     """Flatten an extension UI node tree for structural assertions."""
