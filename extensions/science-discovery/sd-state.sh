@@ -6,7 +6,7 @@ umask 077
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 base="${EXTENSION_STATE_DIR:-$HOME/.jiuwenswarm/extension/state}"
 state="$base/science.discovery.research"
-backup="$HOME/ScienceDiscovery-backup-0.9.253"
+backup="$HOME/ScienceDiscovery-backup-0.9.262"
 [[ "$base" == /* && "$HOME" == /* && -d "$base" && ! -L "$base" ]] || fail "未找到本机扩展状态目录，请核对 WorkSwarm 数据位置。"
 for dir in "$state" "$state/sessions" "$backup" "$backup/sessions"; do
   [[ ! -L "$dir" ]] || fail "不支持符号链接目录。"
