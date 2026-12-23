@@ -150,6 +150,41 @@ def review_text(value, limit=None):
     return value
 
 
+STATE_COLORS = {"queued": "default", "running": "processing", "completed": "success",
+                "failed": "error", "cancelled": "warning", "unknown": "magenta"}
+
+
+def executions_card(records, log_notes=None):
+    """J8/J12: activity card for this session's managed background executions."""
+    if not records:
+        return None
+    log_notes = log_notes or {}
+    items = []
+    for r in records:
+        state = r.get("state") or "unknown"
+        eid = r.get("executionId") or ""
+        when = r.get("finishedAt") or r.get("queuedAt") or r.get("acceptedAt") or ""
+        stamp = (when[:19].replace("T", " ") + "Z") if when else ""
+        buttons = [action("View logs", "exec_logs_" + eid, type="text", icon="terminal")]
+        if r.get("phase") != "settled" and state not in ("completed", "failed", "cancelled"):
+            buttons.append(action("Cancel", "exec_cancel_" + eid, type="text", icon="x-circle"))
+        line = row(tag(state, STATE_COLORS.get(state, "default")),
+                   text(r.get("commandPreview") or eid, size="small"),
+                   muted(stamp), *buttons, wrap=True, justify="between")
+        parts = [line]
+        if state == "unknown":
+            parts.append(muted("状态未验证，请勿重新提交。用 execution_status 查询，等待 Runner 恢复。"))
+        note = log_notes.get(eid)
+        if note:
+            chunks = note.get("chunks") or []
+            if chunks:
+                parts.append(muted("日志（最近）：" + " | ".join(str(c) for c in chunks[-3:])[:300]))
+            if note.get("truncated") or note.get("retentionTruncated"):
+                parts.append(muted("日志被截断，模型可用 execution_logs 从 nextCursor 续读。"))
+        items.append(column(*parts, gap="xs"))
+    return card(section("后台执行", tag("Runner 受管")), column(*items, gap="sm"))
+
+
 def icon(name):
     return Node("Icon", {"name": name})
 
@@ -4256,6 +4291,7 @@ class Research:
         self.graph_requests = ContextVar("sd_graph_requests", default=None)
         self.inflight = {}
         self.runner_blocks = {}
+        self.exec_log_notes = {}
         self.jobs = set()
         self.calculations = set()
         self.requests = {}
@@ -4480,10 +4516,17 @@ class Research:
             entries = await output_files.listed_entries(
                 ops, state.get("outputs", {}).get(req.target.instance_key, {})
             )
+            root = reply_view(state, req.target.instance_key, entries, audits)
+            execs = executions_card(
+                sd_runner.load_records((self.sid(ops) or ("", ""))[1]),
+                self.exec_log_notes.get(self.sid(ops)),
+            )
+            if execs is not None:
+                root = column(root, execs, gap="md")
             return await next_handler(
                 Event(
                     event.event_type,
-                    replace(req, root=reply_view(state, req.target.instance_key, entries, audits)),
+                    replace(req, root=root),
                 )
             )
         if (req.target.slot_id == PANEL and req.target.instance_key != "reader"
@@ -5116,6 +5159,24 @@ class Research:
             if (block and sid and target.session_id == sid[1] and target.slot_id == BAR
                     and target.instance_key == "mode" and key == block.action_id):
                 block.cancel.set()
+            return receipt
+        if isinstance(key, str) and sid and (key.startswith("exec_cancel_") or key.startswith("exec_logs_")):
+            eid = key.split("_", 2)[2]
+            b = sd_runner.binding(sid)
+            if not b or sid[0]:
+                return receipt
+            if key.startswith("exec_cancel_"):
+                try:
+                    await asyncio.to_thread(sd_runner.cancel, b, eid)
+                except (OSError, ValueError):
+                    pass  # keep the receipt; the card refreshes on next render
+            else:
+                try:
+                    view = await asyncio.to_thread(sd_runner.logs, b, eid, 0)
+                    self.exec_log_notes.setdefault(sid, {})[eid] = view
+                except (OSError, ValueError):
+                    self.exec_log_notes.setdefault(sid, {}).pop(eid, None)
+            await self.render_targets(ops, [(AFTER, SLOTS[AFTER])])
             return receipt
         if key == "pick_off":
             self.study_controls.pop(sid, None)

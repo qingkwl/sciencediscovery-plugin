@@ -358,6 +358,55 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["state"], "cancelled")
             self.assertIn("execution_status", json.dumps(result, ensure_ascii=False))
 
+    # ---------- 提交 7：活动执行 UI（J8/J12） ----------
+    def test_activity_card_renders_states(self):
+        """J8/J12：各状态徽标、Cancel 按钮、unknown 标注。"""
+        records = [
+            dict(executionId="a1", commandPreview="python train.py", state="queued",
+                 phase="pending", queuedAt="2026-12-23T03:00:00Z"),
+            dict(executionId="a2", commandPreview="python eval.py", state="running",
+                 phase="pending", queuedAt="2026-12-23T03:01:00Z"),
+            dict(executionId="a3", commandPreview="sleep 100", state="completed",
+                 phase="settled", finishedAt="2026-12-23T03:02:00Z"),
+            dict(executionId="a4", commandPreview="false", state="failed",
+                 phase="settled", finishedAt="2026-12-23T03:03:00Z"),
+            dict(executionId="a5", commandPreview="cat x", state="cancelled",
+                 phase="settled", finishedAt="2026-12-23T03:04:00Z"),
+            dict(executionId="a6", commandPreview="bash job.sh", state="unknown",
+                 phase="pending", note="状态未验证，不重放，等 Runner 恢复后用 execution_status 查询。"),
+        ]
+        node = extension.executions_card(records)
+        dumped = json.dumps(_walk(node), ensure_ascii=False)
+        for state in ("queued", "running", "completed", "failed", "cancelled", "unknown"):
+            self.assertIn(state, dumped)
+        # 每条 pending 有 Cancel 按钮、View logs 入口
+        for eid in ("a1", "a2", "a6"):
+            self.assertIn("exec_cancel_" + eid, dumped)
+        # unknown 有显式标注
+        self.assertIn("状态未验证", dumped)
+        self.assertIn("请勿重新提交", dumped)
+        # 空记录 → None（不渲染空卡）
+        self.assertIsNone(extension.executions_card([]))
+
+
+def _walk(node):
+    """Flatten an extension UI node tree for structural assertions."""
+    out = []
+    def rec(n):
+        if isinstance(n, (list, tuple)):
+            for i in n:
+                rec(i)
+            return
+        if hasattr(n, "children"):
+            out.append(n.props or {})
+            if getattr(n, "events", None):
+                out.append(n.events)
+            rec(n.children)
+        elif isinstance(n, str):
+            out.append(n)
+    rec(node)
+    return out
+
 
 if __name__ == "__main__":
     unittest.main()
