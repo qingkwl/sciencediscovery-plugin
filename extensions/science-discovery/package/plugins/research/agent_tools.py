@@ -692,17 +692,52 @@ async def script_proposal(ops, state, args, statement, algorithm):
 
 
 async def run_shell(host, ops, turn, args):
-    """Forward only foreground command requests to the host's checked shell."""
+    """Foreground on the bound Runner / native bash; background is Runner-managed (J1/J2)."""
     if (not turn.get("request_id") or not turn.get("user_query") or turn.get("native_search")
             or turn.get("brief") == "no_tools" or turn.get("local_reply")
             or turn.get("conversation_only") or turn.get("lookup_only") or turn.get("exited")):
         return dict(error="inactive_tool_context")
     command = args.get("command")
-    if (set(args) - {"command", "call_goal"} or not isinstance(command, str)
-            or not command.strip() or len(command) > 32000 or "\x00" in command):
-        return dict(error="仅支持当前工作区前台执行，请只提供非空 command。未执行。")
+    background = args.get("background")
+    wait_ms = args.get("wait_ms")
+    allowed = {"command", "call_goal", "background", "wait_ms"}
+    if (set(args) - allowed or not isinstance(command, str)
+            or not command.strip() or len(command) > 32000 or "\x00" in command
+            or background not in (None, True, False)
+            or (wait_ms is not None and (type(wait_ms) is not int or not 0 <= wait_ms <= 300000))):
+        return dict(error="仅支持当前工作区执行，参数需为非空 command（≤32000 字符）、可选 background（布尔）与 wait_ms（0–300000 毫秒整数）。未执行。")
     from . import sd_runner
+    import uuid as _uuid
     target = sd_runner.binding(host.sid(ops))
+    if background:
+        if target is None or target is False:
+            return dict(error="当前会话未绑定 Runner，无受管后台执行。请先绑定 Runner 或使用前台执行。", executed=False)
+        if "runner_target" in turn and target.runner != turn.get("runner_target"):
+            return dict(error="RUNNER_BINDING_CHANGED", executed=False)
+        execution_id = _uuid.uuid4().hex
+        try:
+            record = await asyncio.to_thread(
+                sd_runner.submit, target, execution_id, command, True)
+        except (OSError, ValueError) as exc:
+            return dict(error="RUNNER_SUBMIT_FAILED", detail=str(exc)[:200], executed=False, retry=True)
+        if wait_ms:
+            deadline = time.monotonic() + wait_ms / 1000
+            delay = 0.2
+            while True:
+                try:
+                    view = await asyncio.to_thread(sd_runner.status, target, execution_id)
+                except (OSError, ValueError) as exc:
+                    return dict(executionId=execution_id, state="unknown", waitExpired=True,
+                                error="RUNNER_STATUS_UNAVAILABLE", detail=str(exc)[:200])
+                if view.get("state") in sd_runner.TERMINAL:
+                    return dict(view, waitBudgetMs=wait_ms)
+                if time.monotonic() >= deadline:
+                    return dict(view, waitExpired=True, waitBudgetMs=wait_ms)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 2.0)
+        return dict(runnerId=target.runner, executionId=record["executionId"], state=record["state"],
+                    phase=record.get("phase"), background=True, command=command[:200],
+                    hint="已受理为受管后台执行。用 execution_status 可继续等待或查询，execution_logs 读增量日志，execution_cancel 取消。")
     if "runner_target" in turn or target is not None:
         if not target or target.runner != turn.get("runner_target"):
             return dict(error="RUNNER_BINDING_CHANGED", executed=False)

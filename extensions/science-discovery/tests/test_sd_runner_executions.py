@@ -15,6 +15,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from package.plugins.research import sd_runner as runner, extension, recovery, setup_sd
+from package.plugins.research import agent_tools
 
 
 def _record(**over):
@@ -52,7 +53,7 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
         self.host = extension.Research()
         self.host.render_targets = AsyncMock()
         self.sid = ("", "web_" + uuid.uuid4().hex)
-        self.turn = {"user_query": "run pwd"}
+        self.turn = {"user_query": "run pwd", "request_id": uuid.uuid4().hex}
         self.host.inflight[self.sid] = self.turn
         self.ops = NS(session_context=NS(session_id=self.sid[1], metadata={}),
                       tool=NS(check=AsyncMock(return_value=NS(decision="allow")), call=AsyncMock()))
@@ -246,6 +247,47 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
             summary = runner.reconcile(self.b)
         saved = runner.load_records(self.b.session)
         self.assertEqual(saved[0]["phase"], "pending")
+
+    # ---------- 提交 5：run_shell background/wait_ms（J1/J2） ----------
+    async def test_run_shell_background_and_wait_ms(self):
+        """J1/J2：绑定受理返回 executionId、wait_ms 预算/越界拒绝、未绑定报错不降级。"""
+        # 绑定 + background：受理路径
+        with patch.object(runner, "submit", return_value=dict(
+                executionId="ex1", state="queued", phase="pending", commandPreview="pwd")) as sub:
+            result = await agent_tools.run_shell(self.host, self.ops, self.turn, dict(
+                command="pwd", background=True))
+            self.assertIn("executionId", result)
+            self.assertEqual(result["executionId"], "ex1")
+            self.assertIn("state", result)
+            sub.assert_called_once()
+            self.assertEqual(sub.call_args.args[2], "pwd")  # submit(b, execution_id, command, ...)
+        # 受理记录已可查询
+        # background + wait_ms：前台等待预算
+        views = iter([dict(executionId="ex2", state="running"),
+                      dict(executionId="ex2", state="completed", outcome="success",
+                           finishedAt="2026-12-23T02:00:00Z")])
+        with patch.object(runner, "submit", return_value=dict(
+                executionId="ex2", state="queued", phase="pending")) as sub, \
+             patch.object(runner, "status", side_effect=lambda b, eid: next(views)):
+            result = await agent_tools.run_shell(self.host, self.ops, self.turn, dict(
+                command="pwd", background=True, wait_ms=1000))
+            self.assertEqual(result["executionId"], "ex2")
+            self.assertEqual(result["state"], "completed")
+        # wait_ms 越界拒绝（>300000）
+        result = await agent_tools.run_shell(self.host, self.ops, self.turn, dict(
+            command="pwd", background=True, wait_ms=300001))
+        self.assertIn("error", result)
+        # wait_ms 非整数拒绝
+        result = await agent_tools.run_shell(self.host, self.ops, self.turn, dict(
+            command="pwd", background=True, wait_ms="fast"))
+        self.assertIn("error", result)
+        # 未绑定时 background 请求明确报错，不降级到前台 bash
+        self.file.unlink()
+        result = await agent_tools.run_shell(self.host, self.ops, self.turn, dict(
+            command="pwd", background=True))
+        self.assertIn("error", result)
+        self.assertIn("未绑定", result["error"])
+        self.ops.tool.call.assert_not_awaited()
 
 
 if __name__ == "__main__":
