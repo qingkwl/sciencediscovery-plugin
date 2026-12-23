@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import threading
 import time
 import urllib.error
@@ -43,6 +44,9 @@ FAULT_STATUSES = frozenset({"failed", "cancelled", "interrupted"})
 SIGNATURE_HEADER = "x-science-execution-signature"
 TIMESTAMP_HEADER = "x-science-execution-timestamp"
 
+log = logging.getLogger("sciencediscovery.evolve.npu_job")
+
+
 
 class NpuJobError(RuntimeError):
     """This search asked for an NPU job and cannot submit one."""
@@ -52,6 +56,58 @@ def execution_signature(token: str, timestamp: str, body: str) -> str:
     """The Runner's execution signature: HMAC-SHA256 of timestamp and body hash."""
     body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()
     return hmac.new(token.encode("utf-8"), f"{timestamp}\n{body_hash}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def _canonical_json(value: Any) -> str:
+    """The Runner's canonical JSON for result digests.
+
+    Mirrors upstream ``services/runner/src/execution-manager.ts``
+    ``canonicalJson``: object keys sort recursively (integer index keys first
+    in numeric order, then the rest in code-unit order); arrays keep order;
+    ``JSON.stringify`` semantics for scalars.
+    """
+    if isinstance(value, dict):
+
+        def sort_key(key: str) -> Tuple[int, int, str]:
+            if key.isdigit() and (key == "0" or not key.startswith("0")):
+                return (0, int(key), key)
+            return (1, 0, key)
+
+        parts = []
+        for key in sorted(value.keys(), key=sort_key):
+            parts.append(json.dumps(key, ensure_ascii=False) + ":" + _canonical_json(value[key]))
+        return "{" + ",".join(parts) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(_canonical_json(item) if item is not None else "null" for item in value) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _result_digest(value: Any) -> str:
+    return "sha256:" + hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _verify_result_digest(record: Mapping[str, Any]) -> Tuple[bool, str]:
+    """Check ``evidence.resultDigest`` before trusting the record's result.
+
+    Mirrors upstream ``managedExecutionTimes``: a completed record that
+    carries a result digest is verified against a locally recomputed digest
+    of its ``result``; a mismatch means the Runner-owned bytes changed and
+    the whole result is discarded. A record without a digest (Runners that
+    do not send one) passes unchanged, as upstream.
+    """
+    evidence = record.get("evidence")
+    if not isinstance(evidence, dict):
+        return True, ""
+    claimed = evidence.get("resultDigest")
+    result = record.get("result")
+    if not isinstance(claimed, str) or not claimed or result is None:
+        return True, ""
+    algorithm, _, value = claimed.partition(":")
+    if algorithm != "sha256" or not value:
+        return False, "unsupported-algorithm"
+    if _result_digest(result) != claimed:
+        return False, "digest-mismatch"
+    return True, ""
 
 
 def score_for_search(metrics: Mapping[str, Any]) -> float:
@@ -178,7 +234,16 @@ class RunnerNpuClient:
                 continue
             if state != "completed":
                 return {"status": state or "unknown", "execution_id": execution_id}, None
-            stdout = str((record.get("result") or {}).get("stdout") or "")
+            result = record.get("result")
+            verdict, reason = _verify_result_digest(record)
+            if not verdict:
+                log.warning(
+                    "result digest mismatch for execution %s: %s",
+                    execution_id, reason,
+                )
+                return {"status": "failed", "execution_id": execution_id,
+                        "reason": "RESULT_DIGEST_MISMATCH"}, None
+            stdout = str((result or {}).get("stdout") or "")
             return {"status": "completed", "execution_id": execution_id}, _artifact(stdout)
 
     def _execution_path(self, execution_id: str, suffix: str = "") -> str:
