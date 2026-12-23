@@ -391,3 +391,23 @@ class NumericalUi(unittest.IsolatedAsyncioTestCase):
                 await rc.check_numerical(render)
                 check.assert_awaited_once()
                 self.assertEqual(states, [True, False])
+
+
+class SocksPreset(unittest.TestCase):
+    """SOCKS proxies need PySocks before pip runs; lock, offline list and wheel must pin one artifact (E8)."""
+
+    DIGEST = "2725bd0a9925919b9b51739eea5f9e2bae91e83288108a9ad338b2e3a4435ee5"
+    WHEEL = "PySocks-1.7.1-py3-none-any.whl"
+
+    def test_socks_preset_matches_locks_and_wheels(self):
+        lock = (base / "package/plugins/research/runtime-requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("pysocks==1.7.1", lock)
+        self.assertIn("--hash=sha256:" + self.DIGEST, lock)
+        wheels = json.loads((base / "offline-wheels.json").read_text(encoding="utf-8"))
+        digest = wheels["common"].get(self.WHEEL)
+        self.assertEqual(digest, self.DIGEST)
+        hashes = "".join(
+            (base / "package/plugins/research" / f"{key}-requirements.txt").read_text(encoding="utf-8")
+            for key in ("runtime", "dataset")
+        )
+        self.assertIn("sha256:" + digest, hashes)
