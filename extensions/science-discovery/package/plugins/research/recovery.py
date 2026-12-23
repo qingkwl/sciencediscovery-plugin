@@ -13,7 +13,13 @@ from . import setup_sd
 log = logging.getLogger(__name__)
 _locks = WeakKeyDictionary()
 _mutations = WeakKeyDictionary()
+_views = WeakKeyDictionary()
 _WORKER = os.urandom(16).hex()
+CONFLICT_NOTICE = "研究进度已变化，请刷新后重试。"
+
+
+class StateConflict(RuntimeError):
+    """The host state version moved; the caller should retry from a fresh read."""
 # Never restore UI actions, file grants, approvals, pending model calls or tool responses.
 FIELDS = ("mode depth budget width template direction maxTokens branches active seq versions "
           "experiments export_drafts interruptedRuns design algorithm origins sd_history page plain_chat reader_font "
@@ -254,9 +260,11 @@ async def put(ops, ref, value, *, expected_version):
             active["worker"] = _WORKER
     result = await ops.state.set(ref, value, expected_version=expected_version)
     if getattr(result, "is_set", True) is False:
-        if ref.scope == "application":
-            return result
-        raise RuntimeError("研究进度已变化，请刷新后重试。")
+        raise StateConflict(CONFLICT_NOTICE)
+    version = getattr(result, "version", None)
+    if type(version) is not int:
+        version = expected_version + 1
+    _record_view(ops, ref, version, value)
     path = location(ops, ref)
     if path and (ref.scope == "application" or value.get("branches")):
         try:
@@ -274,19 +282,45 @@ async def put(ops, ref, value, *, expected_version):
     return result
 
 
-def _mutation_lock(ops, ref):
+def _state_key(ops, ref):
     ctx = getattr(ops, "session_context", None)
     meta = getattr(ctx, "metadata", {}) if ctx else {}
-    key = (
+    return (
         getattr(ref, "package", None),
         getattr(ref, "scope", None),
         getattr(ref, "key", None),
         getattr(ctx, "session_id", None) if ctx else None,
         meta.get("user_id") if isinstance(meta, dict) else None,
     )
+
+
+def _mutation_lock(ops, ref):
     loop = asyncio.get_running_loop()
     locks = _mutations.setdefault(loop, {})
-    return locks.setdefault(key, asyncio.Lock())
+    return locks.setdefault(_state_key(ops, ref), asyncio.Lock())
+
+
+def _record_view(ops, ref, version, value):
+    loop = asyncio.get_running_loop()
+    views = _views.setdefault(loop, {})
+    views[_state_key(ops, ref)] = {
+        "version": version,
+        "revision": revision(version, value),
+    }
+
+
+def view_stamp(ops, ref):
+    """Last successfully committed revision seen locally for ``ref``, or None.
+
+    Only a successful put advances the stamp. A failed write or a change that
+    aborts (returns None) leaves the previous stamp untouched so a stale view
+    can never be mistaken for a newer commit.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    return (_views.get(loop) or {}).get(_state_key(ops, ref))
 
 
 async def mutate(ops, ref, change, *, attempts=3):
@@ -298,7 +332,7 @@ async def mutate(ops, ref, change, *, attempts=3):
     writing.  The write always carries that snapshot's host version as
     expected_version; a version conflict retries from a new read.  Returns the
     committed snapshot (with schemaVersion stamped by put), or None when the
-    change aborted.  After ``attempts`` conflicts a RuntimeError is raised so
+    change aborted.  After ``attempts`` conflicts a StateConflict is raised so
     event entry points can render a retryable notice.
     """
     if type(attempts) is not int or attempts < 1:
@@ -311,16 +345,16 @@ async def mutate(ops, ref, change, *, attempts=3):
                 return None
             try:
                 result = await put(ops, ref, proposal, expected_version=snap.version)
-            except RuntimeError:
+            except StateConflict:
                 if attempt + 1 < attempts:
                     continue
                 raise
             if getattr(result, "is_set", True) is False:
                 if attempt + 1 < attempts:
                     continue
-                raise RuntimeError("研究进度已变化，请刷新后重试。")
+                raise StateConflict(CONFLICT_NOTICE)
             version = getattr(result, "version", None)
             if type(version) is not int:
                 version = snap.version + 1
             return StateSnapshot(True, _json_clone(proposal), version)
-    raise RuntimeError("研究进度已变化，请刷新后重试。")
+    raise StateConflict(CONFLICT_NOTICE)

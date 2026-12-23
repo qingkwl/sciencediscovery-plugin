@@ -281,7 +281,10 @@ async def perform(ops, s, cmd):
                 raise ValueError("unknown action")
             rows = [x for x in rows if x["token"] != item["token"]]
             msg = "已忘记这份进度。原会话和已恢复的副本仍然保留。"
-        result = await recovery.put(ops, ref, rows, expected_version=old.version)
+        try:
+            result = await recovery.put(ops, ref, rows, expected_version=old.version)
+        except recovery.StateConflict:
+            raise LookupError("进度已变化，请刷新后重试。")
         if not result.is_set:
             raise LookupError("进度已变化，请刷新后重试。")
         s["shelf"]["items"] = [describe(i) for i in rows]

@@ -429,3 +429,242 @@ class WriteCallers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(live["probe"], probe)
         self.assertEqual(reply, experiment.describe(saved["design"]))
         self.assertGreaterEqual(writes, 4)
+
+
+class ConflictHandling(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = patch.object(recovery.setup_sd, "STATE_DIR", Path(self.tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def host(self, value, version=1, session="write-caller"):
+        class Host:
+            def __init__(self, snap):
+                self.snap = snap
+                self.sets = 0
+                self.write = None
+
+            async def get(self, ref):
+                return StateSnapshot(
+                    self.snap.exists, copy.deepcopy(self.snap.value), self.snap.version)
+
+            async def set(self, ref, value, *, expected_version):
+                self.sets += 1
+                if self.write:
+                    return self.write(self, ref, value, expected_version)
+                if expected_version != self.snap.version:
+                    return NS(is_set=False)
+                self.snap = StateSnapshot(True, copy.deepcopy(value), self.snap.version + 1)
+                return NS(is_set=True, version=self.snap.version)
+
+        host = Host(StateSnapshot(True, copy.deepcopy(value), version))
+        ops = NS(session_context=NS(session_id=session, metadata={"user_id": "id"}),
+                 state=NS(get=host.get, set=host.set),
+                 ui=NS(render=AsyncMock()),
+                 session=NS(model=AsyncMock(return_value="m")))
+        return host, ops
+
+    @staticmethod
+    def conflict_then_ok(times):
+        def write(host, ref, value, expected_version):
+            if host.sets <= times:
+                return NS(is_set=False)
+            if expected_version != host.snap.version:
+                return NS(is_set=False)
+            host.snap = StateSnapshot(True, copy.deepcopy(value), host.snap.version + 1)
+            return NS(is_set=True, version=host.snap.version)
+        return write
+
+    def test_state_conflict_is_a_runtime_error(self):
+        self.assertTrue(issubclass(recovery.StateConflict, RuntimeError))
+        self.assertEqual(recovery.CONFLICT_NOTICE, "研究进度已变化，请刷新后重试。")
+
+    async def test_put_conflicts_raise_state_conflict_for_both_scopes(self):
+        state = ui.unpack(NS(exists=False))
+        host, ops = self.host(state, version=1)
+        host.write = lambda host, ref, value, expected_version: NS(is_set=False)
+        with self.assertRaises(recovery.StateConflict):
+            await recovery.put(ops, ui.STATE, dict(state, page="evolve"), expected_version=1)
+        ref = ui.graph_setting(ops)
+        with self.assertRaises(recovery.StateConflict):
+            await recovery.put(ops, ref, {"disabled": True}, expected_version=0)
+        self.assertEqual(host.sets, 2)
+
+    async def test_mutate_and_commit_state_raise_state_conflict_on_exhaustion(self):
+        state = ui.unpack(NS(exists=False))
+        state.update(page="tree", mode="tree", branches=[{"name": "Q", "notes": []}])
+        host, ops = self.host(state, version=1)
+        host.write = lambda host, ref, value, expected_version: NS(is_set=False)
+        plugin = ui.Research()
+        with self.assertRaises(recovery.StateConflict):
+            await recovery.mutate(ops, ui.STATE, lambda snap: dict(snap.value, page="evolve"))
+        self.assertEqual(host.sets, 3)
+        host.snap = StateSnapshot(True, dict(copy.deepcopy(state), page="papers"), 2)
+        with self.assertRaises(recovery.StateConflict):
+            await plugin.commit_state(
+                ops, NS(exists=True, version=1, value=copy.deepcopy(state)),
+                dict(copy.deepcopy(state), page="papers"))
+        self.assertEqual(host.sets, 3)
+
+    async def test_view_stamp_advances_only_after_a_successful_commit(self):
+        state = ui.unpack(NS(exists=False))
+        state.update(page="tree", mode="tree", branches=[{"name": "Q", "notes": []}])
+        host, ops = self.host(state, version=1, session="view-stamp")
+        self.assertIsNone(recovery.view_stamp(ops, ui.STATE))
+
+        saved = await recovery.mutate(
+            ops, ui.STATE, lambda snap: dict(copy.deepcopy(snap.value), page="evolve"))
+        stamp = recovery.view_stamp(ops, ui.STATE)
+        self.assertEqual(stamp, {
+            "version": 2,
+            "revision": recovery.revision(2, host.snap.value),
+        })
+        self.assertEqual(stamp["revision"], recovery.revision(saved.version, saved.value))
+
+        self.assertIsNone(await recovery.mutate(ops, ui.STATE, lambda snap: None))
+        self.assertEqual(recovery.view_stamp(ops, ui.STATE), stamp)
+
+        host.write = lambda host, ref, value, expected_version: NS(is_set=False)
+        with self.assertRaises(recovery.StateConflict):
+            await recovery.mutate(
+                ops, ui.STATE, lambda snap: dict(copy.deepcopy(snap.value), page="papers"))
+        self.assertEqual(recovery.view_stamp(ops, ui.STATE), stamp)
+
+    async def test_handle_conflict_exhaustion_shows_retryable_notice(self):
+        state = ui.unpack(NS(exists=False))
+        state.update(page="tree", mode="tree")
+        host, ops = self.host(state, version=1)
+        host.write = self.conflict_then_ok(3)
+        receipt = NS(accepted=True)
+        plugin = ui.Research()
+        event = NS(event_input=NS(
+            target=NS(slot_id=ui.PANEL, instance_key="notebook"),
+            payload={"action_id": "page_evolve"}))
+        result = await plugin.handle(event, ops, AsyncMock(return_value=receipt))
+        self.assertIs(result, receipt)
+        self.assertEqual(host.sets, 4)
+        self.assertEqual(host.snap.version, 2)
+        self.assertEqual(host.snap.value["page"], "tree")
+        self.assertEqual(host.snap.value["chat_note"], recovery.CONFLICT_NOTICE)
+        ops.ui.render.assert_awaited()
+
+    async def test_pick_off_conflict_exhaustion_keeps_retryable_notice(self):
+        state = ui.unpack(NS(exists=False))
+        state.update(page="tree", mode="tree", chat_note="旧提示", chat_target="x",
+                     pending={"id": 1})
+        host, ops = self.host(state, version=1)
+        host.write = self.conflict_then_ok(3)
+        receipt = NS(accepted=True)
+        plugin = ui.Research()
+        event = NS(event_input=NS(
+            target=NS(slot_id=ui.BAR, instance_key="mode"), payload={"action_id": "pick_off"}))
+        result = await plugin.handle(event, ops, AsyncMock(return_value=receipt))
+        self.assertIs(result, receipt)
+        self.assertEqual(host.sets, 4)
+        self.assertEqual(host.snap.version, 2)
+        self.assertEqual(host.snap.value["chat_note"], "退出未保存，请重试。")
+        self.assertEqual(host.snap.value["pending"], {"id": 1})
+        self.assertEqual(host.snap.value["chat_target"], "x")
+        self.assertEqual(host.snap.value["page"], "tree")
+
+    async def test_validate_dataset_conflict_exhaustion_reports_changed_state(self):
+        from package.plugins.research import experiment
+
+        plugin = ui.Research()
+        plugin.repaint = AsyncMock()
+        state = dict(mode="evolve", page="evolve", active=0, branches=[dict(name="Q", notes=[])])
+        d = experiment.create(state, "study")
+        d.update(kind="program", status="design", step=1, metric="mae", direction="minimize",
+                 input="run.json", files=["base.py", "table.csv"], local=True,
+                 dataset=dict(rows=400, targetColumn="y", split=dict(
+                     rolloutShards=4, gateShards=8, testShards=2, shardRows=10)))
+        saved = copy.deepcopy(state)
+        calls = []
+
+        async def get(ref):
+            return NS(exists=True, version=1, value=copy.deepcopy(saved))
+
+        async def put(ref, value, *, expected_version):
+            calls.append((expected_version, "schemaVersion" in value))
+            return NS(is_set=False)
+
+        ops = NS(state=NS(get=get, set=put))
+        reply = await plugin.validate_dataset(ops, state, NS(version=1))
+        self.assertEqual(reply, "实验状态已变化，请查看当前进度。")
+        self.assertEqual(calls, [(1, True)])
+
+    async def test_continuity_application_conflict_returns_refresh_message(self):
+        from package.plugins.research import continuity as c, lab
+
+        state = dict(mode="report", active=0, branches=[dict(name="研究温度", notes=[])])
+        lab.save(state, "t1", "夏季需要分区观测。")
+        ctx = NS(session_id="a", metadata={"user_id": "u"})
+
+        async def get(ref):
+            return StateSnapshot(False, None, 0)
+
+        async def set(ref, value, *, expected_version):
+            return NS(is_set=False)
+
+        ops = NS(session_context=ctx, state=NS(get=get, set=set))
+        with patch.object(c, "host", AsyncMock(return_value=("ref", True, False))):
+            reply = await c.perform(ops, state, "save")
+        self.assertEqual(reply, "进度已变化，请刷新后重试。")
+
+    async def test_start_conflict_exhaustion_returns_output_with_notice(self):
+        state = ui.unpack(NS(exists=False))
+        state.update(page="tree", mode="tree", branches=[{"name": "Q", "notes": []}],
+                     tree_submission={"pending": True})
+        host, ops = self.host(state, version=1)
+        host.write = self.conflict_then_ok(3)
+        plugin = ui.Research()
+        event = NS(event_input=NS(turn_id="t", text="你好"))
+        output = await plugin.start(event, ops, AsyncMock(return_value="host-output"))
+        self.assertEqual(output, "host-output")
+        self.assertEqual(host.sets, 4)
+        self.assertEqual(host.snap.value["chat_note"], recovery.CONFLICT_NOTICE)
+        self.assertIn("tree_submission", host.snap.value)
+        self.assertEqual(host.snap.value["page"], "tree")
+
+    async def test_step_conflict_exhaustion_returns_retryable_answer(self):
+        from package.plugins.research import experiment
+
+        state = ui.unpack(NS(exists=False))
+        state.update(page="evolve", mode="evolve", active=0, branches=[{"name": "Q", "notes": []}])
+        d = experiment.create(state, "study")
+        d.update(status="running", step=4, auto=True, launch=True, request="old",
+                 launchTurn="tok")
+        host, ops = self.host(state, version=1)
+        host.write = self.conflict_then_ok(3)
+        plugin = ui.Research()
+        plugin.inflight[plugin.sid(ops)] = dict(
+            turn="t", local_reply="等待", design=d["id"], launchTurn="tok", launch_turn="tok")
+        event = NS(event_input=NS(turn_id="t", index=0))
+        out = await plugin.step(event, ops, AsyncMock(side_effect=AssertionError("called")))
+        self.assertEqual(out.turn_id, "t")
+        self.assertEqual(out.answer, recovery.CONFLICT_NOTICE)
+        self.assertEqual(host.sets, 4)
+        self.assertEqual(host.snap.value["chat_note"], recovery.CONFLICT_NOTICE)
+        self.assertEqual(host.snap.value["design"].get("request"), "old")
+
+    async def test_complete_conflict_exhaustion_returns_result_with_notice(self):
+        from package.plugins.research import experiment
+
+        state = ui.unpack(NS(exists=False))
+        state.update(page="evolve", mode="evolve", active=0, branches=[{"name": "Q", "notes": []}])
+        d = experiment.create(state, "study")
+        host, ops = self.host(state, version=1)
+        host.write = self.conflict_then_ok(3)
+        plugin = ui.Research()
+        plugin.inflight[plugin.sid(ops)] = dict(
+            turn="t", design=d["id"], request_id="req", request="req",
+            mode="evolve", ix=0, trace=[], passive=False)
+        event = NS(event_input=NS(turn_id="t", reason="completed", answer="已完成。"))
+        result = await plugin.complete(event, ops, AsyncMock(return_value="host-result"))
+        self.assertEqual(result, "host-result")
+        self.assertEqual(host.sets, 4)
+        self.assertEqual(host.snap.value["chat_note"], recovery.CONFLICT_NOTICE)
+        self.assertIsNone(host.snap.value["design"].get("request"))
+        self.assertEqual(host.snap.value["page"], "evolve")

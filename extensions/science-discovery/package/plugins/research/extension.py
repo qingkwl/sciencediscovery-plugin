@@ -4477,7 +4477,7 @@ class Research:
             try:
                 await recovery.mutate(
                     ops, ref, lambda snap: {"disabled": key == "graph_disable"})
-            except RuntimeError:
+            except recovery.StateConflict:
                 raise RuntimeError("图谱设置已变化，请刷新后重试。")
             self.graph_checks.pop(sid, None)
         await self.render_targets(ops, [(PANEL, "notebook")])
@@ -4809,6 +4809,20 @@ class Research:
             except Exception:
                 logging.getLogger(__name__).debug("Research frame unavailable: %s", slot)
 
+    async def conflict_notice(self, ops, message=recovery.CONFLICT_NOTICE):
+        """Record a retryable conflict notice in the latest state and repaint."""
+        def note(snap):
+            st = unpack(snap)
+            st["chat_note"] = message
+            return st
+
+        try:
+            saved = await recovery.mutate(ops, STATE, note)
+        except recovery.StateConflict:
+            return
+        if saved is not None:
+            await self.chat_refresh(ops, unpack(saved))
+
     async def commit_state(self, ops, snapshot, state):
         """Commit state derived from ``snapshot`` through the write coordinator.
 
@@ -4821,7 +4835,7 @@ class Research:
 
         def replace(snap):
             if recovery.revision(snap.version, getattr(snap, "value", None)) != base:
-                raise RuntimeError("研究进度已变化，请刷新后重试。")
+                raise recovery.StateConflict(recovery.CONFLICT_NOTICE)
             return state
 
         return await recovery.mutate(ops, STATE, replace)
@@ -4845,7 +4859,7 @@ class Research:
                 lambda snap: state if snap.version == snapshot.version else None,
                 attempts=1,
             )
-        except RuntimeError:
+        except recovery.StateConflict:
             return "实验状态已变化，请查看当前进度。"
         if saved is None:
             return "实验状态已变化，请查看当前进度。"
@@ -4871,7 +4885,7 @@ class Research:
 
             try:
                 saved = await recovery.mutate(ops, STATE, apply)
-            except RuntimeError:
+            except recovery.StateConflict:
                 raise RuntimeError("验证进度保存失败。")
             if saved is None:
                 return None
@@ -4939,7 +4953,7 @@ class Research:
 
                 try:
                     saved = await recovery.mutate(ops, STATE, record)
-                except RuntimeError as problem:
+                except recovery.StateConflict as problem:
                     logging.getLogger(__name__).warning(
                         "Evolve checkpoint rejected %s", type(problem).__name__
                     )
@@ -5192,6 +5206,13 @@ class Research:
         receipt = await next_handler(event)
         if not receipt.accepted:
             return receipt
+        try:
+            return await self.handle_action(event, ops, receipt)
+        except recovery.StateConflict:
+            await self.conflict_notice(ops)
+        return receipt
+
+    async def handle_action(self, event, ops, receipt):
         data = event.event_input.payload
         key = data.get("action_id")
         sid = self.sid(ops)
@@ -5274,8 +5295,9 @@ class Research:
 
             try:
                 saved = await recovery.mutate(ops, STATE, switch)
-            except RuntimeError:
-                raise RuntimeError("退出未保存，请重试。")
+            except recovery.StateConflict:
+                await self.conflict_notice(ops, "退出未保存，请重试。")
+                return receipt
             st = unpack(saved) if saved is not None else {}
             d = seen.get("design") or {}
             await self.chat_refresh(ops, st)
@@ -6077,6 +6099,13 @@ class Research:
 
     async def start(self, event, ops, next_handler):
         output = await next_handler(event)
+        try:
+            return await self.start_turn(event, ops, output)
+        except recovery.StateConflict:
+            await self.conflict_notice(ops)
+        return output
+
+    async def start_turn(self, event, ops, output):
         sid = self.sid(ops)
         if sid:
             req, when = self.requests.pop(sid, (None, 0))
@@ -6662,7 +6691,11 @@ class Research:
             if token:
                 turn["lookup_only"] = True
                 turn["local_reply"] = "已提交实验，请查看进展看板。"
-                turn["local_reply"] = await self.confirmed_search_reply(ops, turn, token)
+                try:
+                    turn["local_reply"] = await self.confirmed_search_reply(ops, turn, token)
+                except recovery.StateConflict:
+                    await self.conflict_notice(ops)
+                    turn["local_reply"] = recovery.CONFLICT_NOTICE
             return TurnStepOutput(
                 turn_id=step.turn_id,
                 index=step.index,
@@ -6756,6 +6789,13 @@ class Research:
 
     async def complete(self, event, ops, next_handler):
         result = await next_handler(event)
+        try:
+            return await self.complete_turn(event, ops, result)
+        except recovery.StateConflict:
+            await self.conflict_notice(ops)
+        return result
+
+    async def complete_turn(self, event, ops, result):
         sid = self.sid(ops)
         data = self.inflight.get(sid)
         if data and data["turn"] == event.event_input.turn_id:
