@@ -7142,7 +7142,7 @@ class Research:
             )
         if not turn or turn.get("lookup_only"):
             return result
-        state = turn["state"]
+        state = recovery.view(turn["state"], "prompt")
         mode = state["mode"]
         tools = getattr(event.event_input, "tools", ())
         if turn.get("prepared_tree") and turn.get("tree_config"):

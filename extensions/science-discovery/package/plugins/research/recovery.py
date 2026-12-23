@@ -122,6 +122,34 @@ def location(ops, ref):
     return setup_sd.STATE_DIR / "recovery-v1" / (digest + ".json")
 
 
+UI_FIELDS = (
+    "chat_history", "chat_ix", "chat_label", "chat_mode", "chat_note", "chat_request",
+    "chat_target", "detail", "expanded", "export_project", "export_token", "export_version",
+    "file", "it_edit", "last_reply", "lookup_prompt", "mcp", "notice", "notice_kind",
+    "notice_page", "outputs", "pending", "preview_link", "reader", "reply_version",
+    "source_confirmation", "source_index", "tree_submission", "version",
+)
+# Each reader only gets the top-level fields it declared. Anything not listed
+# (or an unknown reader) is invisible: ``view`` returns an empty mapping.
+READER_FIELDS = {
+    "prompt": (
+        "mode", "active", "branches", "versions", "design", "width", "depth", "budget",
+        "template", "direction", "seq", "schemaVersion",
+    ),
+    "tool": (*FIELDS, "mcp"),
+    "report": ("active", "branches", "versions"),
+    "ui": tuple(sorted(set(FIELDS) | set(UI_FIELDS))),
+}
+
+
+def view(state, reader):
+    """Return a top-level copy of ``state`` limited to what ``reader`` may read."""
+    fields = READER_FIELDS.get(reader)
+    if not fields or not isinstance(state, dict):
+        return {}
+    return {key: state[key] for key in fields if key in state}
+
+
 def clean(state):
     data = {k: state[k] for k in FIELDS if k in state}
     # Only restore a passive view over this session's saved data. Never

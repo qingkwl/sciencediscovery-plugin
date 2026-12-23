@@ -668,3 +668,107 @@ class ConflictHandling(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.snap.value["chat_note"], recovery.CONFLICT_NOTICE)
         self.assertIsNone(host.snap.value["design"].get("request"))
         self.assertEqual(host.snap.value["page"], "evolve")
+
+
+class ReaderViews(unittest.IsolatedAsyncioTestCase):
+    def full(self):
+        return dict(
+            schemaVersion=1, mode="tree", active=0, page="tree", reader="@memory",
+            branches=[{"name": "Q", "notes": ["SECRET-NOTE"]}], versions=[],
+            design={"id": "d", "kind": "text", "status": "design", "step": 0},
+            width=2, depth=5, budget=20, template="通用科学假设", direction="maximize",
+            pending={"grant": True}, chat_note="UI only", outputs={"x": 1},
+            preview_link={"path": "p", "key": "k"}, export_token="tok", mcp="mcp_x",
+            experiments={}, sd_history={}, seq=1,
+        )
+
+    def test_view_limits_fields_and_rejects_unknown_readers(self):
+        state = self.full()
+        self.assertEqual(set(recovery.READER_FIELDS), {"prompt", "tool", "report", "ui"})
+        prompt = recovery.view(state, "prompt")
+        self.assertTrue(set(prompt) <= set(recovery.READER_FIELDS["prompt"]))
+        for key in ("mode", "active", "branches", "versions", "design", "width",
+                    "depth", "budget", "template", "direction"):
+            self.assertIn(key, prompt)
+        for key in ("page", "reader", "pending", "chat_note", "outputs", "preview_link",
+                    "export_token", "mcp"):
+            self.assertNotIn(key, prompt)
+        report = recovery.view(state, "report")
+        self.assertEqual(set(report), {"active", "branches", "versions"})
+        tool = recovery.view(state, "tool")
+        self.assertTrue(set(tool) <= set(recovery.READER_FIELDS["tool"]))
+        self.assertIn("branches", tool)
+        self.assertIn("mcp", tool)
+        for key in ("pending", "preview_link", "chat_note", "outputs", "reader"):
+            self.assertNotIn(key, tool)
+        ui = recovery.view(state, "ui")
+        for key in ("page", "reader", "chat_note", "pending", "outputs", "preview_link"):
+            self.assertIn(key, ui)
+        for reader in ("", "unknown", None):
+            self.assertEqual(recovery.view(state, reader), {})
+        self.assertEqual(recovery.view(None, "prompt"), {})
+        self.assertEqual(recovery.view({}, "prompt"), {})
+        prompt["mode"] = "off"
+        self.assertEqual(state["mode"], "tree")
+
+    def test_prompt_paths_use_the_prompt_view(self):
+        from dataclasses import dataclass
+        from package.plugins.research import prompt_sd
+
+        @dataclass(frozen=True)
+        class Result:
+            sections: tuple
+
+        state = self.full()
+        state["versions"] = [
+            dict(id=4, branch=0, calculation=dict(stdout="平均值 = 5\nUNTRUSTED text 3"))]
+        state["pending"] = {"grant": "PENDING-ONLY"}
+        with patch.object(recovery, "view", wraps=recovery.view) as view:
+            lead = prompt_sd.tree_instructions(state)
+            record = prompt_sd.numeric_record(state)
+            text = prompt_sd.compose(Result(()), [], "tree", "question", state).sections[0].text
+        self.assertIn("平均值 = 5", record)
+        self.assertNotIn("UNTRUSTED", record)
+        self.assertIn("maxNodes", lead)
+        self.assertNotIn("SECRET-NOTE", text)
+        self.assertNotIn("PENDING-ONLY", text)
+        self.assertIn("prompt", [call.args[1] for call in view.call_args_list])
+
+    def test_report_capture_reads_only_the_report_view(self):
+        from package.plugins.research import lab, report_refs
+
+        state = dict(
+            mode="report", active=0, versions=[], pending={"grant": "PENDING-ONLY"},
+            branches=[dict(name="主问题", notes=["record", "42 · A paper"],
+                           citations={"42 · A paper": dict(identifier="42", title="A paper")})])
+        lab.save(state, "initial", "data")
+        with patch.object(recovery, "view", wraps=recovery.view) as view:
+            frozen = report_refs.capture(state)
+        self.assertEqual([call.args[1] for call in view.call_args_list], ["report"])
+        self.assertEqual(frozen["sources"], ["record", "42 · A paper"])
+        self.assertEqual(len(frozen["citations"]), 1)
+        self.assertEqual((len(frozen["inputs"]), frozen["reference_schema"]), (1, 1))
+        with patch.object(recovery, "view", return_value={}):
+            with self.assertRaises(KeyError):
+                report_refs.capture(state)
+
+    async def test_extension_prompt_reads_state_through_the_prompt_view(self):
+        from dataclasses import dataclass
+        from package.plugins.research import prompt_sd
+
+        @dataclass(frozen=True)
+        class Result:
+            sections: tuple
+
+        state = self.full()
+        plugin = ui.Research()
+        ops = NS(session_context=NS(session_id="view-turn", metadata={"user_id": "id"}))
+        plugin.inflight[plugin.sid(ops)] = dict(
+            mode="tree", state=state, ix=0, turn="t", facts="FACTS", control="")
+        event = NS(event_input=NS(tools=()))
+        with patch.object(recovery, "view", wraps=recovery.view) as view:
+            rendered = await plugin.prompt(event, ops, AsyncMock(return_value=Result(())))
+        body = rendered.sections[0].text
+        self.assertIn("SD_RESEARCH", body)
+        self.assertIn("prompt", [call.args[1] for call in view.call_args_list])
+        self.assertNotIn("SECRET-NOTE", body)

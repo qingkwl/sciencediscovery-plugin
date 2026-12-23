@@ -1,9 +1,11 @@
 """Resolve only the evidence and inputs frozen for this specific report turn."""
 
+from . import recovery
 from .lab import digest
 
 
 def capture(state):
+    state = recovery.view(state, "report")
     branch = state["branches"][state["active"]]
     notes = list(branch["notes"])
     selected = branch.get("citations", {})

@@ -5,6 +5,7 @@ from pathlib import Path
 import json
 import re
 from openjiuwen.core.events.builtins.event_types.prompt_compose import PromptSectionSpec
+from . import recovery
 
 DIR = Path(__file__).parent
 BASE = (DIR / "workspace_rules.md").read_text(encoding="utf-8").strip()
@@ -68,6 +69,7 @@ def workspace(tools):
 def tree_instructions(state):
     from .ideas import config, effective_settings
 
+    state = recovery.view(state, "prompt")
     current = state["branches"][state["active"]].get("research") or {}
     settings = current.get("settings")
     if not settings:
@@ -124,6 +126,7 @@ def numeric_record(state):
     """Include only numerical results in the system prompt. Some beta1 hosts
     omit runtime attachments when the active expert has no changes.
     """
+    state = recovery.view(state, "prompt")
     if not state:
         return ""
     for item in reversed(state.get("versions", [])):
@@ -156,6 +159,7 @@ def numeric_record(state):
 
 def compose(result, tools, mode, task, state=None, *, brief=False):
     scoped = mode != "off"
+    state = recovery.view(state, "prompt") if state else state
     # Keep the upstream workspace rules and identity. Avoid caching a turn-only
     # ban on tools in the system prompt; the dispatcher enforces that separately.
     product = PRODUCT if scoped or not brief else PRODUCT.partition("\n")[0]
