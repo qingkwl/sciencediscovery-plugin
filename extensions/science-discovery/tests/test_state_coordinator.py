@@ -1001,9 +1001,9 @@ class TurnSnapshots(unittest.IsolatedAsyncioTestCase):
             plugin = ui.Research()
             with patch.object(recovery, "capture", wraps=recovery.capture) as capture:
                 await plugin.start(self.event("你好"), ops, AsyncMock(return_value="out"))
-            capture.assert_awaited_once()
-            self.assertEqual(capture.await_args.args[1], ui.graph_setting(ops))
-            self.assertEqual(host.reads, ["session", "application"])
+            self.assertEqual([call.args[1] for call in capture.await_args_list],
+                             [ui.graph_setting(ops), ui.STATE])
+            self.assertEqual(host.reads, ["session", "application", "session"])
             turn = plugin.inflight[plugin.sid(ops)]
             self.assertIn("brief", turn)
             self.assertEqual(turn["state_version"], version)
@@ -1052,3 +1052,146 @@ class TurnSnapshots(unittest.IsolatedAsyncioTestCase):
                          "rendered")
         ops.ui.render.assert_awaited_once()
         self.assertEqual(host.reads, ["session"])
+
+
+class TraceCheckpoints(unittest.IsolatedAsyncioTestCase):
+    """K5: version-and-digest trace checkpoints at start, commit and complete."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = patch.object(recovery.setup_sd, "STATE_DIR", Path(self.tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def host(self, state, version=1):
+        class Host:
+            def __init__(self, snap):
+                self.snap = snap
+                self.fail = False
+
+            async def get(self, ref):
+                return StateSnapshot(
+                    self.snap.exists, copy.deepcopy(self.snap.value), self.snap.version)
+
+            async def set(self, ref, value, *, expected_version):
+                if self.fail or expected_version != self.snap.version:
+                    return NS(is_set=False)
+                self.snap = StateSnapshot(True, copy.deepcopy(value), self.snap.version + 1)
+                return NS(is_set=True, version=self.snap.version)
+
+        host = Host(StateSnapshot(True, copy.deepcopy(state), version))
+        ops = NS(session_context=NS(session_id="trace", metadata={"user_id": "id"}),
+                 state=NS(get=host.get, set=host.set),
+                 ui=NS(render=AsyncMock()),
+                 tool=NS(register=AsyncMock()),
+                 session=NS(model=AsyncMock(return_value="m")))
+        return host, ops
+
+    @staticmethod
+    def state():
+        s = ui.unpack(NS(exists=False))
+        s.update(mode="tree", page="tree", branches=[{"name": "Q", "notes": []}])
+        return s
+
+    async def test_checkpoint_records_fresh_version_and_digest(self):
+        import hashlib
+
+        host, ops = self.host(self.state(), version=2)
+        first = await recovery.checkpoint(ops, "start", ui.STATE)
+        digest = hashlib.sha256(
+            recovery.canonical_json(host.snap.value).encode()).hexdigest()
+        self.assertEqual(set(first), {"phase", "ref", "version", "digest"})
+        self.assertEqual(first["phase"], "start")
+        self.assertEqual(first["ref"], "science.discovery.research:session:research")
+        self.assertEqual(first["version"], 2)
+        self.assertEqual(first["digest"], digest)
+        self.assertEqual(recovery.revision(2, host.snap.value), "2:" + digest)
+        self.assertEqual(recovery.checkpoints(ops, ui.STATE), [first])
+
+        await recovery.mutate(ops, ui.STATE, lambda snap: dict(snap.value, page="evolve"))
+        second = await recovery.checkpoint(ops, "complete", ui.STATE)
+        self.assertEqual(second["version"], 3)
+        self.assertNotEqual(second["digest"], first["digest"])
+        self.assertEqual([row["phase"] for row in recovery.checkpoints(ops, ui.STATE)],
+                         ["start", "complete"])
+
+        host.fail = True
+        with self.assertRaises(recovery.StateConflict):
+            await recovery.mutate(ops, ui.STATE, lambda snap: dict(snap.value, page="papers"))
+        third = await recovery.checkpoint(ops, "commit", ui.STATE)
+        self.assertEqual(third["version"], 3)
+        self.assertEqual(third["digest"], second["digest"])
+        self.assertEqual(len(recovery.checkpoints(ops, ui.STATE)), 3)
+        self.assertEqual(recovery.checkpoints(ops, ui.graph_setting(ops)), [])
+
+    async def test_checkpoint_history_keeps_the_newest_64(self):
+        host, ops = self.host(self.state(), version=1)
+        rows = []
+        for i in range(70):
+            await recovery.mutate(
+                ops, ui.STATE, lambda snap, i=i: dict(snap.value, page=f"p{i}"))
+            rows.append(await recovery.checkpoint(ops, "commit", ui.STATE))
+        history = recovery.checkpoints(ops, ui.STATE)
+        self.assertEqual(len(history), recovery.CHECKPOINT_LIMIT)
+        self.assertEqual(recovery.CHECKPOINT_LIMIT, 64)
+        self.assertEqual(history[0]["version"], host.snap.version - 63)
+        self.assertEqual(history[-1]["version"], host.snap.version)
+        self.assertEqual([row["version"] for row in history],
+                         [row["version"] for row in rows[-64:]])
+        self.assertEqual(history[0]["digest"], rows[-64]["digest"])
+
+    @staticmethod
+    def event(content, turn="t1"):
+        import json
+        msg = {"type": "user input", "origin_kind": "external_user_authored",
+               "source": "webui", "content": content}
+        return NS(event_input=NS(turn_id=turn, text="你收到一条消息：\n" + json.dumps(msg)))
+
+    async def test_start_records_a_start_checkpoint(self):
+        import hashlib
+
+        host, ops = self.host(self.state(), version=1)
+        plugin = ui.Research()
+        await plugin.start(self.event("你好"), ops, AsyncMock(return_value="out"))
+        rows = recovery.checkpoints(ops, ui.STATE)
+        self.assertEqual([row["phase"] for row in rows], ["start"])
+        self.assertEqual(rows[0]["version"], 1)
+        self.assertEqual(rows[0]["digest"], hashlib.sha256(
+            recovery.canonical_json(host.snap.value).encode()).hexdigest())
+
+    async def test_handle_commit_records_a_commit_checkpoint(self):
+        import hashlib
+
+        host, ops = self.host(self.state(), version=1)
+        plugin = ui.Research()
+        event = NS(event_input=NS(
+            target=NS(slot_id=ui.PANEL, instance_key="notebook"),
+            payload={"action_id": "page_evolve"}))
+        receipt = NS(accepted=True)
+        result = await plugin.handle(event, ops, AsyncMock(return_value=receipt))
+        self.assertIs(result, receipt)
+        self.assertEqual(host.snap.version, 2)
+        rows = recovery.checkpoints(ops, ui.STATE)
+        self.assertEqual([row["phase"] for row in rows], ["commit"])
+        self.assertEqual(rows[0]["version"], 2)
+        self.assertEqual(rows[0]["digest"], hashlib.sha256(
+            recovery.canonical_json(host.snap.value).encode()).hexdigest())
+
+    async def test_complete_finalize_records_a_complete_checkpoint(self):
+        import hashlib
+
+        host, ops = self.host(self.state(), version=1)
+        plugin = ui.Research()
+        plugin.inflight[plugin.sid(ops)] = dict(
+            turn="t", request_id="req", request="req", mode="tree", ix=0,
+            trace=[], passive=False, sources=[], mcp=None, query_sha=None)
+        event = NS(event_input=NS(turn_id="t", reason="completed", answer="已保存。"))
+        result = await plugin.complete(event, ops, AsyncMock(return_value="host-result"))
+        self.assertEqual(result, "host-result")
+        self.assertEqual(host.snap.version, 2)
+        rows = recovery.checkpoints(ops, ui.STATE)
+        self.assertEqual([row["phase"] for row in rows], ["complete"])
+        self.assertEqual(rows[0]["version"], 2)
+        self.assertEqual(rows[0]["digest"], hashlib.sha256(
+            recovery.canonical_json(host.snap.value).encode()).hexdigest())

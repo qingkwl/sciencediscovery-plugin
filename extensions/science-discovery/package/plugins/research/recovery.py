@@ -14,6 +14,8 @@ log = logging.getLogger(__name__)
 _locks = WeakKeyDictionary()
 _mutations = WeakKeyDictionary()
 _views = WeakKeyDictionary()
+_checkpoints = WeakKeyDictionary()
+CHECKPOINT_LIMIT = 64
 _WORKER = os.urandom(16).hex()
 CONFLICT_NOTICE = "研究进度已变化，请刷新后重试。"
 
@@ -83,8 +85,12 @@ def canonical_json(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
+def digest(value):
+    return hashlib.sha256(canonical_json(value).encode()).hexdigest()
+
+
 def revision(version, value):
-    return f"{version}:{hashlib.sha256(canonical_json(value).encode()).hexdigest()}"
+    return f"{version}:{digest(value)}"
 
 
 def location(ops, ref):
@@ -376,6 +382,47 @@ def view_stamp(ops, ref):
     except RuntimeError:
         return None
     return (_views.get(loop) or {}).get(_state_key(ops, ref))
+
+
+def _state_label(ref):
+    return ":".join(str(getattr(ref, part, "")) for part in ("package", "scope", "key"))
+
+
+async def checkpoint(ops, phase, ref):
+    """Record the committed host revision and digest at a turn checkpoint.
+
+    The value is always captured fresh from the host (never reused across a
+    write, and never advanced by a rejected ``expected_version``), so the
+    entry belongs to the revision that is live at this phase.  History keeps
+    the newest ``CHECKPOINT_LIMIT`` entries for this state address.
+    """
+    captured = await capture(ops, ref)
+    raw = captured["revision"]
+    version = int(raw) if raw.isdigit() else raw
+    value = captured["value"]
+    entry = {
+        "phase": phase,
+        "ref": _state_label(ref),
+        "version": version,
+        "digest": None if value is None else digest(value),
+    }
+    loop = asyncio.get_running_loop()
+    rows = _checkpoints.setdefault(loop, {}).setdefault(_state_key(ops, ref), [])
+    rows.append(entry)
+    del rows[:-CHECKPOINT_LIMIT]
+    log.info("SD state checkpoint %s %s v%s %s",
+             phase, entry["ref"], version, entry["digest"])
+    return dict(entry)
+
+
+def checkpoints(ops, ref):
+    """Recorded trace checkpoints for ``ref``, oldest first."""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return []
+    rows = (_checkpoints.get(loop) or {}).get(_state_key(ops, ref)) or []
+    return [dict(row) for row in rows]
 
 
 async def mutate(ops, ref, change, *, attempts=3):

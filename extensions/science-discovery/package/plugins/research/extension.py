@@ -5965,6 +5965,7 @@ class Research:
                 if key == "prepare_review" and state.get("notice"):
                     state["chat_note"] = state["notice"]
                 await self.commit_state(ops, snapshot, state)
+                await recovery.checkpoint(ops, "commit", STATE)
                 await self.chat_refresh(ops, state)
                 if state.get("design", {}).get("request") and key.startswith(
                     ("pick_", "ed_")
@@ -6105,10 +6106,12 @@ class Research:
     async def start(self, event, ops, next_handler):
         output = await next_handler(event)
         try:
-            return await self.start_turn(event, ops, output)
+            result = await self.start_turn(event, ops, output)
         except recovery.StateConflict:
             await self.conflict_notice(ops)
-        return output
+            return output
+        await recovery.checkpoint(ops, "start", STATE)
+        return result
 
     async def start_turn(self, event, ops, output):
         sid = self.sid(ops)
@@ -7138,6 +7141,8 @@ class Research:
                 return fresh
 
             saved = await recovery.mutate(ops, STATE, finalize)
+            if saved is not None:
+                await recovery.checkpoint(ops, "complete", STATE)
             state = unpack(saved) if saved is not None else state
             if (
                 data
