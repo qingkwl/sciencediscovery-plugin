@@ -61,9 +61,26 @@ MODES = {
 # Delegate to the normal host chain. No allow override, changes to host permissions
 # or local command execution. Other dispatch and unapproved connectors stay filtered.
 WORKSPACE_TOOLS = frozenset({"write_file", "edit_file", "bash"})
+
+# Host subagent tool surface (build_subagent_tools in jiuwenswarm): the plugin
+# registers sd-<role> subagent types and composes dispatch guidance, so the
+# research-mode gate must let these six tools through. Without them every
+# subagent_spawn is denied and the registered roles can never be dispatched
+# (caught in real-machine acceptance on 2026-12-23).
+HOST_SUBAGENT_TOOLS = frozenset(
+    {
+        "subagent_spawn",
+        "subagent_wait",
+        "subagent_list",
+        "subagent_send_input",
+        "subagent_close",
+        "subagent_resume",
+    }
+)
 ALLOWED = (
     WORKSPACE_TOOLS
     | agent_tools.NAMES
+    | HOST_SUBAGENT_TOOLS
     | frozenset(
         {
             "read_file",
