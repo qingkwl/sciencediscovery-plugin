@@ -109,6 +109,45 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
         again = recovery.read(stale)
         self.assertNotIn("internalToken", again[0])
 
+    # ---------- 提交 3：status/logs 端点函数（C4/C6/D6） ----------
+    def test_status_and_logs_owner_params_and_cursor(self):
+        """C4/C6/D6：owner 查询参数来自 Binding、游标透传 nextCursor/truncated、404 错误码。"""
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(status=200, read=lambda n=65536: json.dumps(
+                dict(executionId="e9", state="running", exitCode=None)).encode())
+            data = runner.status(self.b, "e9")
+            self.assertEqual(data["executionId"], "e9")
+            self.assertEqual(data["state"], "running")
+            method, route = Conn.return_value.request.call_args.args[0], \
+                Conn.return_value.request.call_args.args[1]
+            self.assertEqual(method, "GET")
+            self.assertIn("/shell-executions/e9", route)
+            self.assertIn("sessionId=" + self.b.session, route)
+            self.assertIn("agentId=desktop", route)
+        # logs 游标透传
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(status=200, read=lambda n=65536: json.dumps(
+                dict(chunks=["line1", "line2"], nextCursor=42, truncated=False,
+                     retentionTruncated=False)).encode())
+            data = runner.logs(self.b, "e9", 40)
+            self.assertEqual(data["chunks"], ["line1", "line2"])
+            self.assertEqual(data["nextCursor"], 42)
+            self.assertFalse(data["truncated"])
+            method, route = Conn.return_value.request.call_args.args[0], \
+                Conn.return_value.request.call_args.args[1]
+            self.assertEqual(method, "GET")
+            self.assertIn("cursor=40", route)
+            self.assertIn("agentId=desktop", route)
+        # 404 → EXECUTION_NOT_FOUND
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(status=404, read=lambda n=65536: b"{}")
+            with self.assertRaises(ValueError) as ctx:
+                runner.status(self.b, "e9")
+            self.assertIn("EXECUTION_NOT_FOUND", str(ctx.exception))
+            with self.assertRaises(ValueError) as ctx:
+                runner.logs(self.b, "e9", 0)
+            self.assertIn("EXECUTION_NOT_FOUND", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

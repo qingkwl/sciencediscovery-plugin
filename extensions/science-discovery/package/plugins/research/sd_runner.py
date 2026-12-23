@@ -91,7 +91,7 @@ def request(b, route, payload=None):
         conn.request("POST" if content is not None else "GET", route, content, headers)
         response = conn.getresponse()
         if response.status not in (200, 202):
-            raise ValueError("Runner request failed")
+            raise ValueError("Runner request failed: " + str(response.status))
         data = json.loads(response.read(262145))
         if not isinstance(data, dict):
             raise ValueError("invalid Runner response")
@@ -243,6 +243,39 @@ def submit(b, execution_id, command, background=True, execution_timeout_ms=None)
                   queuedAt=data.get("queuedAt"), acceptedAt=datetime.now(timezone.utc).isoformat(),
                   submissionDigest=data.get("requestDigest"), phase="pending", state=data.get("state", "queued"))
     return save_record(b, record)
+
+
+def status(b, execution_id):
+    """GET /shell-executions/:id with owner query params from the Binding."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", execution_id):
+        raise ValueError("invalid execution id")
+    route = "/shell-executions/{}?sessionId={}&agentId=desktop".format(execution_id, b.session)
+    try:
+        data, _ = request(b, route)
+    except ValueError as exc:
+        if "failed: 404" in str(exc):
+            raise ValueError("EXECUTION_NOT_FOUND: " + execution_id) from exc
+        raise
+    if data.get("executionId") != execution_id:
+        raise ValueError("EXECUTION_NOT_FOUND: " + execution_id)
+    return data
+
+
+def logs(b, execution_id, cursor=0):
+    """GET /shell-executions/:id/logs with cursor pagination."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", execution_id) or type(cursor) is not int or cursor < 0:
+        raise ValueError("invalid logs query")
+    route = "/shell-executions/{}/logs?sessionId={}&agentId=desktop&cursor={}".format(
+        execution_id, b.session, cursor)
+    try:
+        data, _ = request(b, route)
+    except ValueError as exc:
+        if "failed: 404" in str(exc):
+            raise ValueError("EXECUTION_NOT_FOUND: " + execution_id) from exc
+        raise
+    if not isinstance(data.get("chunks"), list) or "nextCursor" not in data:
+        raise ValueError("invalid logs response")
+    return data
 
 
 @dataclass
