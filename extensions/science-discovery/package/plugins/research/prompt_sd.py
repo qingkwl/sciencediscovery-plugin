@@ -183,6 +183,12 @@ def compose(result, tools, mode, task, state=None, *, brief=False):
     if "run_shell" in tools and not brief:
         blocks.append("用户点名 run_shell 时用 run_shell(command)，它复用宿主 bash 和权限检查。未指定命令工具时，优先直接使用宿主提供的 bash，让宿主在必要时显示审批。在 Linux 或 macOS 工作区执行 Python 3 脚本时使用 python3，遵守项目已有运行环境。"
                       "遇到拒绝、待审批或结果不明时不要改用其他工具重试。")
+    if "execution_status" in tools and not brief:
+        blocks.append("长任务（训练、评测、数据批处理）且会话已绑定 Runner 时，用 run_shell(command, background=true) 受理为受管后台执行，立即拿到 executionId。之后用 execution_status(executionId, wait_ms) 等待或查询；等待结束不代表命令结束，可再次等待。"
+                      "用 execution_logs(executionId, cursor) 增量读日志，截断时从 nextCursor 续读。需要中止时用 execution_cancel(executionId)，取消后仍需用 execution_status 确认终止状态。"
+                      "禁止用 sleep、tail、while 循环等前台命令轮询后台任务状态；禁止把已受理的后台任务重新提交。")
+    if "run_shell" in tools and "execution_status" not in tools and not brief:
+        blocks.append("会话未绑定 Runner 时没有受管后台执行，后台需求需向用户说明并保持前台执行。")
     if scoped:
         if mode == "tree" and state:
             blocks.append(tree_instructions(state))
