@@ -16,7 +16,60 @@ _WORKER = os.urandom(16).hex()
 # Never restore UI actions, file grants, approvals, pending model calls or tool responses.
 FIELDS = ("mode depth budget width template direction maxTokens branches active seq versions "
           "experiments export_drafts interruptedRuns design algorithm origins sd_history page plain_chat reader_font "
-          "automaticReviewEnabled").split()
+          "automaticReviewEnabled schemaVersion").split()
+
+SCHEMA_VERSION = 1
+
+
+def _json_clone(value):
+    try:
+        raw = json.dumps(value, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("State must contain only finite JSON values") from exc
+    return json.loads(raw)
+
+
+def migrate_state(state, target=SCHEMA_VERSION, migrations=None):
+    """Upgrade a saved state one declared schema version at a time.
+
+    Ported from the original migrateComponentState: positive integer versions,
+    no downgrade, an explicit step for each version, JSON-only results, and
+    the source snapshot is never mutated.
+    """
+    table = MIGRATIONS if migrations is None else migrations
+    limit = 2**53 - 1
+    if type(target) is not int or not 1 <= target <= limit:
+        raise ValueError("Invalid state schema version")
+    if not isinstance(state, dict):
+        raise ValueError("Invalid state schema version")
+    if "schemaVersion" in state:
+        version = state["schemaVersion"]
+        if type(version) is not int or not 1 <= version <= limit:
+            raise ValueError("Invalid state schema version")
+    else:
+        version = 0  # legacy checkpoints predate the version field
+    if version > target:
+        raise ValueError("不支持的状态版本（State downgrade is unsupported）")
+    current = _json_clone(state)
+    while version < target:
+        step = table.get(version)
+        if step is None:
+            raise ValueError(f"Missing state migration: research@{version}")
+        upgraded = step(current)
+        if not isinstance(upgraded, dict):
+            raise ValueError("State migration result must be a JSON object")
+        upgraded["schemaVersion"] = version + 1
+        current = _json_clone(upgraded)
+        version += 1
+    return current
+
+
+def _upgrade_from_v0(state):
+    from . import experiment
+    return experiment.upgrade_state(state)
+
+
+MIGRATIONS = {0: _upgrade_from_v0}
 
 
 def location(ops, ref):
@@ -173,6 +226,8 @@ async def get(ops, ref):
 
 
 async def put(ops, ref, value, *, expected_version):
+    if getattr(ref, "scope", "") == "session" and isinstance(value, dict):
+        value["schemaVersion"] = SCHEMA_VERSION
     if getattr(ref, "scope", "") == "session":
         active = value.get("idea_live") or value.get("design", {})
         if value.get("idea_live") or active.get("status") in ("running", "checking"):

@@ -9,7 +9,7 @@ from package.plugins.research import conversation, extension as ui
 
 class StudyProgress(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.state = dict(mode="off", active=0, width=1, budget=100, depth=5,
+        self.state = dict(schemaVersion=1, mode="off", active=0, width=1, budget=100, depth=5,
                           branches=[dict(name="主问题", notes=[])])
         conversation.prepare(self.state, "研究树：比较求积误差", [])
 

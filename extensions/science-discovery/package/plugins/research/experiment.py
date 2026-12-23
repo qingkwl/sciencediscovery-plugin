@@ -536,6 +536,12 @@ def migrate(s):
         s["mode"], s["page"] = prior
 
 
+def upgrade_state(s):
+    """Schema v0 -> v1 step registered in recovery.MIGRATIONS."""
+    migrate(s)
+    return s
+
+
 async def samples(ops, d):
     if not d.get("input"):
         raise programs.ExperimentError("缺少样本。请发送「样本：项目内文件路径」。")

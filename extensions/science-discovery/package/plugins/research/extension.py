@@ -4228,8 +4228,7 @@ def update(state, key, value):
 
 def unpack(snapshot):
     if snapshot.exists:
-        state = json.loads(json.dumps(snapshot.value, ensure_ascii=False))
-        experiment.migrate(state)
+        state = recovery.migrate_state(snapshot.value)
         # Before 163 local evidence edits recorded an assistant message ID
         # even though beta1 emits no extension slot for this kind of reply.
         if (state.get("chat_mode") == "tree" and state.get("chat_request")
@@ -4247,6 +4246,7 @@ def unpack(snapshot):
             }
         return state
     return {
+        "schemaVersion": recovery.SCHEMA_VERSION,
         "mode": "off",
         "depth": 5,
         "budget": 100,
