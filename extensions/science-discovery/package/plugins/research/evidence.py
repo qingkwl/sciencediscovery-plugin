@@ -6,8 +6,13 @@ from io import BytesIO
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import tarfile
+
+PACKAGE_VERSION = json.loads(
+    Path(__file__).with_name("manifest.json").read_text(encoding="utf-8")
+)["package"]["version"]
 
 
 def encode(data):
@@ -651,9 +656,9 @@ def archive(state, token, *, reproduce=None):
         createdAt=created,
         producer=dict(
             product="ScienceDiscovery",
-            version="0.9.244",
+            version=PACKAGE_VERSION,
             plugin="science.discovery.native",
-            pluginVersion="0.9.244",
+            pluginVersion=PACKAGE_VERSION,
         ),
         source=dict(projectId=project, sessionIds=[sid], title=title),
         inventory=inventory,
