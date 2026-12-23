@@ -46,6 +46,24 @@ TIMESTAMP_HEADER = "x-science-execution-timestamp"
 
 log = logging.getLogger("sciencediscovery.evolve.npu_job")
 
+#: Runner contract error codes whose code is safe to surface. Any code not in
+#: this map, and any remote error text, is untrusted: it is dropped from the
+#: raised message and only logged locally (mirrors the upstream allowlist in
+#: packages/executor/src/runner-client.ts RUNNER_ERROR_CODE_MESSAGES).
+REMOTE_ERROR_MESSAGES: Mapping[str, str] = {
+    "EXECUTION_ID_CONFLICT": "the runner already has an execution with this id",
+    "EXECUTION_NOT_FOUND": "the runner no longer knows this execution",
+    "EXECUTION_UNAVAILABLE": "the runner cannot accept executions right now",
+    "EXECUTION_RECOVERY_PENDING": "the runner is recovering its execution ledger",
+    "EXECUTION_RESOURCE_QUARANTINED": "the runner quarantined this execution's resources",
+    "EXECUTION_LEDGER_UNAVAILABLE": "the runner's execution ledger is unavailable",
+    "RUNNER_ALREADY_ACTIVE": "another runner already owns this ledger",
+    "RUNNER_SHUTTING_DOWN": "the runner is shutting down",
+    "WORKSPACE_COMMIT_FAILED": "the runner could not commit the workspace",
+}
+
+#: The fixed local message for any other remote failure. Never carries remote text.
+REMOTE_ERROR_GENERIC = "the runner rejected or failed this request"
 
 
 class NpuJobError(RuntimeError):
@@ -84,6 +102,23 @@ def _canonical_json(value: Any) -> str:
 
 def _result_digest(value: Any) -> str:
     return "sha256:" + hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _sanitized_remote_error(status: int, payload: Any) -> str:
+    """Turn a Runner error response into a fixed local message.
+
+    Only an allowlisted ``code`` survives, mapped to its local message; the
+    remote ``error``/``message`` text is never copied into the raised message
+    (it is untrusted and logged locally instead).
+    """
+    code = None
+    if isinstance(payload, dict):
+        candidate = payload.get("code")
+        if isinstance(candidate, str) and candidate in REMOTE_ERROR_MESSAGES:
+            code = candidate
+    if code is not None:
+        return f"the runner rejected this request ({status}, {code})"
+    return f"the runner rejected this request ({status})"
 
 
 def _verify_result_digest(record: Mapping[str, Any]) -> Tuple[bool, str]:
@@ -268,7 +303,19 @@ class RunnerNpuClient:
                 status = response.status
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace")
-            raise NpuJobError(f"runner {method} {path} returned {error.code}: {detail}") from error
+            try:
+                payload = json.loads(detail) if detail else None
+            except json.JSONDecodeError:
+                payload = None
+            # The remote error text and any code outside the allowlist are
+            # untrusted (upstream runner-client.ts): only an allowlisted code
+            # survives in the message, mapped to a fixed local wording; the
+            # raw body is logged locally for diagnostics, never raised.
+            log.warning("runner %s %s failed with %s: %s",
+                        method, path.split("?", 1)[0], error.code, detail[:500])
+            raise NpuJobError(
+                _sanitized_remote_error(error.code, payload)
+            ) from error
         except urllib.error.URLError as error:
             raise NpuJobError(f"runner {method} {path} failed: {error.reason}") from error
         if not payload:
