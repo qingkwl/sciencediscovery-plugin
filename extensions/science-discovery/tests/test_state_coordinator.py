@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from openjiuwen.core.extension.data.state_models import StateSnapshot
@@ -97,3 +97,25 @@ class StateWriteHost(unittest.IsolatedAsyncioTestCase):
             host.snap = StateSnapshot(False)
             restored = await recovery.get(ops, ui.STATE)
             self.assertEqual(restored.value["schemaVersion"], recovery.SCHEMA_VERSION)
+
+
+class CaptureState(unittest.IsolatedAsyncioTestCase):
+    def ops(self, snapshot):
+        return NS(session_context=NS(session_id="test", metadata={"user_id": "id"}),
+                  state=NS(get=AsyncMock(return_value=snapshot)))
+
+    async def test_capture_binds_revision_and_deep_copies_the_value(self):
+        original = {"active": 0, "mode": "tree", "branches": [{"name": "Q", "notes": []}]}
+        snapshot = StateSnapshot(True, original, 7)
+        ops = self.ops(snapshot)
+        captured = await recovery.capture(ops, ui.STATE)
+        self.assertEqual(captured["revision"], "7")
+        self.assertEqual(captured["value"], original)
+        captured["value"]["branches"][0]["notes"].append("changed")
+        self.assertEqual(original["branches"][0]["notes"], [])
+        self.assertEqual(snapshot.value["branches"][0]["notes"], [])
+
+    async def test_capture_of_a_missing_state_keeps_revision_zero(self):
+        ops = self.ops(StateSnapshot(False))
+        captured = await recovery.capture(ops, ui.STATE)
+        self.assertEqual(captured, {"revision": "0", "value": None})

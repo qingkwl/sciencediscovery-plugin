@@ -225,6 +225,17 @@ async def get(ops, ref):
     return snap
 
 
+async def capture(ops, ref):
+    """Return the state bound to its host version, as a deep copy.
+
+    The revision is the host version as a decimal string; changing the
+    captured value can never alias the snapshot it came from.
+    """
+    snap = await get(ops, ref)
+    value = None if snap.value is None else _json_clone(snap.value)
+    return {"revision": str(snap.version), "value": value}
+
+
 async def put(ops, ref, value, *, expected_version):
     if getattr(ref, "scope", "") == "session" and isinstance(value, dict):
         value["schemaVersion"] = SCHEMA_VERSION
