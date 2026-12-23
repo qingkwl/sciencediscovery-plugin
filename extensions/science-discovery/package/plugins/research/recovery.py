@@ -245,6 +245,194 @@ def read(path):
     return json.loads(raw)
 
 
+def _history_payload(result):
+    """Return the structured payload of one paired tool result, or None."""
+    value = result.get("result")
+    if value is None:
+        text = result.get("text")
+        if not isinstance(text, str):
+            return None
+        try:
+            value = json.loads(text)
+        except ValueError:
+            return None
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+
+def _history_pairs(messages):
+    """Pair each tool call with its result in host history order.
+
+    Mirrors the original hydrate: calls enter a pending map by call ID and a
+    later tool result pops its call, so results are observed in sequence
+    order. Calls the host already paired in place (an outcome on the call
+    itself without a separate result message) are kept at the end in their
+    original order.
+    """
+    pending, pairs = {}, []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        uses = message.get("toolUses")
+        if isinstance(uses, list):
+            for call in uses:
+                if (isinstance(call, dict) and isinstance(call.get("tool_use_id"), str)
+                        and call["tool_use_id"] and isinstance(call.get("tool"), str)):
+                    pending[call["tool_use_id"]] = call
+        rows = message.get("toolResults")
+        if isinstance(rows, list):
+            for result in rows:
+                if not isinstance(result, dict):
+                    continue
+                call = pending.pop(result.get("tool_use_id"), None)
+                if call is not None:
+                    pairs.append((call, result))
+    for call in pending.values():
+        if "result" in call or "text" in call:
+            result = {
+                "tool_use_id": call["tool_use_id"],
+                "text": call.get("text") if isinstance(call.get("text"), str) else "",
+                "isError": call.get("isError") is True,
+            }
+            if "result" in call:
+                result["result"] = call["result"]
+            pairs.append((call, result))
+    return pairs
+
+
+def _history_number(value, prefix):
+    if isinstance(value, str) and value.startswith(prefix) and value[len(prefix):].isdigit():
+        number = int(value[len(prefix):])
+        return number if number > 0 else None
+    return None
+
+
+def rebuild_from_history(messages):
+    """Rebuild whitelisted persistent fields from paired host tool history.
+
+    Only successful ``search_literature`` and ``declare_artifact`` results
+    contribute, using the same shapes the live writers produce:
+
+    * search rows become the active branch's ``papers`` snapshot and its
+      evidence ``notes`` / ``citations`` / ``note_ids`` (like
+      ``conversation.save_paper``, capped at 12 notes);
+    * declared artifacts become ``versions`` metadata records (no body text
+      is present in history, so the record is marked ``cut``).
+
+    Returns None when the history holds no recognized result.
+    """
+    from . import lab
+
+    notes, note_ids, citations = [], {}, {}
+    papers, versions = None, {}
+    for call, result in _history_pairs(messages):
+        if result.get("isError") is True:
+            continue
+        payload = _history_payload(result)
+        if not isinstance(payload, dict) or payload.get("error"):
+            continue
+        name = call.get("tool")
+        if name == "search_literature":
+            rows = payload.get("rows")
+            query, source = payload.get("query"), payload.get("source")
+            if (not isinstance(rows, list) or not isinstance(query, str)
+                    or not isinstance(source, str)):
+                continue
+            papers = {"query": query, "source": source, "rows": _json_clone(rows)}
+            if isinstance(payload.get("provider"), str):
+                papers["provider"] = payload["provider"]
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                identifier, title = row.get("identifier"), row.get("title")
+                if not isinstance(identifier, str) or not isinstance(title, str):
+                    continue
+                note = (identifier + " · " + title)[:280]
+                if note in notes or len(notes) >= 12:
+                    continue
+                notes.append(note)
+                citations[note] = {k: v for k, v in row.items() if k != "abstract"}
+                key = lab.digest(note)
+                note_ids[key] = key[:32]
+        elif name == "declare_artifact":
+            version = _history_number(payload.get("version_id"), "version-")
+            sha, path = payload.get("sha256"), payload.get("path")
+            if (version is None or not isinstance(sha, str) or not isinstance(path, str)
+                    or payload.get("unchanged") is True):
+                continue
+            versions[version] = {
+                "id": version,
+                "branch": 0,
+                "path": ["主问题"],
+                "stage": "report",
+                "turn": call["tool_use_id"],
+                "time": "",
+                "model": None,
+                "tools": [],
+                "sha": sha,
+                "text": "",
+                "cut": True,
+                "previous": None,
+                "sources": [],
+                "note_ids": {},
+                "mcp": None,
+                "citations": [],
+                "file": path,
+                "origin": "llm_declared",
+                "artifact_root": _history_number(payload.get("artifact_id"), "result-") or version,
+            }
+    if papers is None and not versions:
+        return None
+    branch = {"name": "主问题", "notes": notes}
+    if note_ids:
+        branch.update(note_ids=note_ids, citations=citations)
+    if papers is not None:
+        branch["papers"] = papers
+    state = {
+        "schemaVersion": SCHEMA_VERSION,
+        "mode": "off",
+        "depth": 5,
+        "budget": 100,
+        "width": 2,
+        "branches": [branch],
+        "active": 0,
+        "rebuilt_from_history": True,
+    }
+    if versions:
+        items = [versions[key] for key in sorted(versions)][-lab.VERSION_LIMIT:]
+        for index, record in enumerate(items):
+            record["previous"] = items[index - 1]["sha"] if index else None
+        state["versions"] = items
+        state["seq"] = items[-1]["id"]
+    return state
+
+
+async def _history_state(ops, ref):
+    """Best-effort hydrate for one missing session state, or None."""
+    if getattr(ref, "scope", "") != "session":
+        return None
+    session = getattr(ops, "session", None)
+    query = getattr(session, "messages", None)
+    if not callable(query):
+        return None
+    try:
+        view = await query()
+    except Exception as exc:
+        log.warning("SD history hydrate skipped (%s)", type(exc).__name__)
+        return None
+    if not isinstance(view, list):
+        return None
+    try:
+        return rebuild_from_history(view)
+    except (TypeError, ValueError, KeyError):
+        log.warning("SD history hydrate rejected")
+        return None
+
+
 async def get(ops, ref):
     snap = await ops.state.get(ref)
     if snap.exists or snap.version:
@@ -271,7 +459,20 @@ async def get(ops, ref):
                 return StateSnapshot(True, saved, snap.version)
         except (ValueError, OSError) as exc:
             log.warning("SD recovery skipped (%s)", type(exc).__name__)
-    return snap
+    rebuilt = await _history_state(ops, ref)
+    if rebuilt is None:
+        return snap
+    # Host state and private copy are both gone: write the rebuild back once
+    # against the missing snapshot's version. A concurrent writer that got
+    # there first wins; the rebuilt value is still returned for this read.
+    try:
+        result = await put(ops, ref, rebuilt, expected_version=snap.version)
+    except StateConflict:
+        return StateSnapshot(True, _json_clone(rebuilt), snap.version)
+    version = getattr(result, "version", None)
+    if type(version) is not int:
+        version = snap.version + 1
+    return StateSnapshot(True, _json_clone(rebuilt), version)
 
 
 async def capture(ops, ref):

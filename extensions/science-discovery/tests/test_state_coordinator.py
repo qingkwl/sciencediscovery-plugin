@@ -1195,3 +1195,283 @@ class TraceCheckpoints(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["version"], 2)
         self.assertEqual(rows[0]["digest"], hashlib.sha256(
             recovery.canonical_json(host.snap.value).encode()).hexdigest())
+
+
+class HistoryHydrate(unittest.IsolatedAsyncioTestCase):
+    """J5: rebuild whitelisted state from paired host tool history."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = patch.object(recovery.setup_sd, "STATE_DIR", Path(self.tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def ops(self, host, messages=None, *, session=True, error=None):
+        class Hook:
+            def __init__(self):
+                self.calls = 0
+
+            async def messages(self):
+                self.calls += 1
+                if error is not None:
+                    raise error
+                return copy.deepcopy(messages if messages is not None else [])
+
+        hook = Hook()
+        ops = NS(session_context=NS(session_id="hydrate", metadata={"user_id": "id"}),
+                 state=NS(get=host.get, set=host.set),
+                 ui=NS(render=AsyncMock()), tool=NS(register=AsyncMock()))
+        if session:
+            ops.session = NS(messages=hook.messages)
+        return ops, hook
+
+    def host(self, exists=False, value=None, version=0):
+        class Host:
+            def __init__(self):
+                self.snap = StateSnapshot(exists, copy.deepcopy(value), version)
+                self.sets = 0
+                self.conflict = False
+
+            async def get(self, ref):
+                return StateSnapshot(
+                    self.snap.exists, copy.deepcopy(self.snap.value), self.snap.version)
+
+            async def set(self, ref, value, *, expected_version):
+                self.sets += 1
+                if self.conflict or expected_version != self.snap.version:
+                    return NS(is_set=False)
+                self.snap = StateSnapshot(True, copy.deepcopy(value), self.snap.version + 1)
+                return NS(is_set=True, version=self.snap.version)
+
+        return Host()
+
+    @staticmethod
+    def call(cid, tool, args, **extra):
+        return {"tool_use_id": cid, "tool": tool, "input": args, **extra}
+
+    @staticmethod
+    def assistant(*uses):
+        return {"role": "assistant", "text": "", "toolUses": list(uses)}
+
+    @staticmethod
+    def results(*rows):
+        return {"role": "user", "text": "", "toolUses": [], "toolResults": list(rows)}
+
+    @staticmethod
+    def result(cid, payload):
+        return {"tool_use_id": cid, "text": "", "isError": False, "result": payload}
+
+    async def test_host_state_and_private_copy_stay_ahead_of_history(self):
+        state = ui.unpack(NS(exists=False))
+        state.update(mode="tree", branches=[{"name": "Q", "notes": ["n"]}])
+        host = self.host(True, state, 4)
+        ops, hook = self.ops(host)
+        snap = await recovery.get(ops, ui.STATE)
+        self.assertEqual((snap.exists, snap.version), (True, 4))
+        self.assertEqual(snap.value["branches"][0]["notes"], ["n"])
+        self.assertEqual((hook.calls, host.sets), (0, 0))
+
+        saved = ui.unpack(NS(exists=False))
+        saved.update(mode="tree", design={"id": "d", "status": "design", "step": 1})
+        host = self.host()
+        ops, hook = self.ops(host,[self.assistant(self.call("c1", "search_literature", {
+            "query": "q", "source": "all", "limit": 5}))])
+        recovery.write(recovery.location(ops, ui.STATE), saved)
+        snap = await recovery.get(ops, ui.STATE)
+        self.assertEqual((snap.exists, snap.version), (True, 0))
+        self.assertTrue(snap.value["design"]["restoredDesign"])
+        self.assertEqual(snap.value["design"]["status"], "design")
+        self.assertEqual((hook.calls, host.sets), (0, 0))
+
+    async def test_history_pairs_calls_and_rebuilds_notes_and_versions(self):
+        import json
+        from package.plugins.research import lab
+
+        rows = [{"identifier": "10.1/a", "title": "A paper", "abstract": "long", "source": "crossref"},
+                {"identifier": "10.1/b", "title": "B paper", "abstract": "x"}]
+        sha = "a" * 64
+        messages = [
+            {"role": "user", "text": "查文献", "toolUses": []},
+            self.assistant(self.call("call-1", "search_literature",
+                                     {"query": "crispr", "source": "all", "limit": 5})),
+            self.results({"tool_use_id": "call-1", "isError": False, "text": json.dumps(
+                {"query": "crispr", "source": "all", "rows": rows, "saved": True})}),
+            self.assistant(self.call("call-2", "declare_artifact", {"path": "report.md"})),
+            self.results(self.result("call-2", {
+                "artifact_id": "result-1", "version_id": "version-1", "path": "report.md",
+                "sha256": sha, "unchanged": False})),
+            self.results(self.result("call-9", {"query": "q", "source": "s", "rows": rows})),
+            self.assistant(self.call("call-3", "search_literature", {
+                "query": "q3", "source": "all", "limit": 5})),
+            self.results({"tool_use_id": "call-3", "text": "", "isError": True, "result": {
+                "query": "q3", "source": "all", "rows": [{"identifier": "bad", "title": "bad"}]}}),
+            self.assistant(self.call("call-4", "search_literature", {
+                "query": "q4", "source": "all", "limit": 5})),
+            self.results(self.result("call-4", {"error": "文献服务失败"})),
+        ]
+        host = self.host()
+        ops, hook = self.ops(host, messages)
+        snap = await recovery.get(ops, ui.STATE)
+        self.assertTrue(snap.exists)
+        value = snap.value
+        self.assertIs(value["rebuilt_from_history"], True)
+        self.assertLessEqual(set(value) - {"rebuilt_from_history"}, set(recovery.FIELDS))
+        self.assertEqual(value["mode"], "off")
+        self.assertEqual(value["schemaVersion"], recovery.SCHEMA_VERSION)
+        branch = value["branches"][0]
+        self.assertEqual(branch["notes"], ["10.1/a · A paper", "10.1/b · B paper"])
+        self.assertEqual(branch["citations"]["10.1/a · A paper"],
+                         {"identifier": "10.1/a", "title": "A paper", "source": "crossref"})
+        self.assertIn(lab.digest("10.1/a · A paper"), branch["note_ids"])
+        self.assertEqual(branch["papers"], {"query": "crispr", "source": "all", "rows": rows})
+        self.assertEqual(len(value["versions"]), 1)
+        record = value["versions"][0]
+        self.assertEqual(record["id"], 1)
+        self.assertEqual(record["branch"], 0)
+        self.assertEqual(record["path"], ["主问题"])
+        self.assertEqual(record["stage"], "report")
+        self.assertEqual(record["turn"], "call-2")
+        self.assertEqual(record["file"], "report.md")
+        self.assertEqual(record["sha"], sha)
+        self.assertEqual(record["origin"], "llm_declared")
+        self.assertEqual(record["artifact_root"], 1)
+        self.assertEqual((record["text"], record["cut"], record["previous"]), ("", True, None))
+        self.assertEqual(value["seq"], 1)
+        unpacked = ui.unpack(snap)
+        self.assertEqual(unpacked["branches"][0]["notes"], branch["notes"])
+        self.assertIs(unpacked["rebuilt_from_history"], True)
+        self.assertEqual((host.sets, hook.calls), (1, 1))
+        self.assertEqual(host.snap.value, value)
+        self.assertEqual(snap.version, 1)
+        saved = recovery.read(recovery.location(ops, ui.STATE))
+        self.assertIn("branches", saved)
+        self.assertNotIn("rebuilt_from_history", saved)
+
+    async def test_paired_result_on_the_call_and_json_text_are_read(self):
+        import json
+
+        first = {"query": "first", "source": "all",
+                 "rows": [{"identifier": "id1", "title": "T1"}]}
+        second = {"query": "second", "source": "host",
+                  "rows": [{"identifier": "id2", "title": "T2"}], "provider": "mcp_web"}
+        messages = [self.assistant(
+            self.call("c1", "search_literature", {"query": "first"}, text=json.dumps(first)),
+            self.call("c2", "search_literature", {"query": "bad"}, text="not json"),
+            self.call("c3", "search_literature", {"query": "failed"}, isError=True,
+                      result=first),
+            self.call("c4", "search_literature", {"query": "second"}, result=second),
+        )]
+        host = self.host()
+        ops, hook = self.ops(host, messages)
+        snap = await recovery.get(ops, ui.STATE)
+        branch = snap.value["branches"][0]
+        self.assertEqual(branch["notes"], ["id1 · T1", "id2 · T2"])
+        self.assertEqual(branch["papers"], {
+            "query": "second", "source": "host", "provider": "mcp_web",
+            "rows": second["rows"]})
+        self.assertEqual((host.sets, hook.calls, snap.version), (1, 1, 1))
+
+    async def test_unmatched_or_failed_history_returns_the_original_snapshot(self):
+        messages = [
+            {"role": "user", "text": "你好", "toolUses": []},
+            {"role": "assistant", "text": "你好", "toolUses": []},
+            self.assistant(self.call("c1", "query_graph", {"query": "x"})),
+            self.results(self.result("c1", {"hits": [], "total": 0, "truncated": False})),
+            self.results(self.result("c2", {"query": "q", "source": "s", "rows": []})),
+            self.assistant(self.call("c3", "search_literature", {"query": "q"})),
+            self.results(self.result("c3", {"query": "q", "source": "s", "rows": "bad"})),
+            self.assistant(self.call("c4", "declare_artifact", {"path": "a.md"})),
+            self.results(self.result("c4", {"artifact_id": "result-1", "version_id": "version-1",
+                                            "path": "a.md", "sha256": "a" * 64,
+                                            "unchanged": True})),
+        ]
+        host = self.host()
+        ops, hook = self.ops(host, messages)
+        snap = await recovery.get(ops, ui.STATE)
+        self.assertEqual((snap.exists, snap.value, snap.version), (False, None, 0))
+        self.assertEqual((host.sets, hook.calls), (0, 1))
+        self.assertFalse(recovery.location(ops, ui.STATE).exists())
+
+    async def test_unavailable_history_keeps_the_original_snapshot(self):
+        host = self.host()
+        ops, _ = self.ops(host, session=False)
+        snap = await recovery.get(ops, ui.STATE)
+        self.assertEqual((snap.exists, snap.version, host.sets), (False, 0, 0))
+
+        host = self.host()
+        ops, hook = self.ops(host, error=RuntimeError("session.messages requires SessionContext"))
+        snap = await recovery.get(ops, ui.STATE)
+        self.assertEqual((snap.exists, snap.version, host.sets, hook.calls), (False, 0, 0, 1))
+
+        host = self.host()
+        ops, hook = self.ops(host, {"messages": []})
+        snap = await recovery.get(ops, ui.STATE)
+        self.assertEqual((snap.exists, snap.version, host.sets), (False, 0, 0))
+
+    async def test_conflicting_write_back_returns_the_rebuilt_value_without_raising(self):
+        messages = [self.assistant(self.call("c1", "search_literature", {"query": "q"})),
+                    self.results(self.result("c1", {
+                        "query": "q", "source": "all",
+                        "rows": [{"identifier": "id", "title": "T"}]}))]
+        host = self.host()
+        host.conflict = True
+        ops, hook = self.ops(host, messages)
+        snap = await recovery.get(ops, ui.STATE)
+        self.assertTrue(snap.exists)
+        self.assertEqual(snap.version, 0)
+        self.assertIs(snap.value["rebuilt_from_history"], True)
+        self.assertEqual(snap.value["branches"][0]["notes"], ["id · T"])
+        self.assertEqual((host.sets, hook.calls), (1, 1))
+        self.assertFalse(host.snap.exists)
+
+    async def test_history_rebuild_keeps_the_newest_64_versions_in_order(self):
+        import hashlib
+
+        messages = []
+        for i in range(1, 71):
+            messages.append(self.assistant(self.call(f"c{i}", "declare_artifact", {"path": f"r{i}.md"})))
+            sha = hashlib.sha256(str(i).encode()).hexdigest()
+            messages.append(self.results(self.result(f"c{i}", {
+                "artifact_id": f"result-{i}", "version_id": f"version-{i}",
+                "path": f"r{i}.md", "sha256": sha, "unchanged": False})))
+        host = self.host()
+        ops, hook = self.ops(host, messages)
+        snap = await recovery.get(ops, ui.STATE)
+        versions = snap.value["versions"]
+        self.assertEqual(len(versions), 64)
+        self.assertEqual([v["id"] for v in versions], list(range(7, 71)))
+        self.assertEqual(snap.value["seq"], 70)
+        self.assertIsNone(versions[0]["previous"])
+        for before, after in zip(versions, versions[1:]):
+            self.assertEqual(after["previous"], before["sha"])
+        self.assertEqual((host.sets, snap.version), (1, 1))
+
+    async def test_notes_stop_at_twelve_and_duplicate_titles_are_kept_once(self):
+        first = {"query": "one", "source": "all",
+                 "rows": [{"identifier": f"id{i}", "title": f"T{i}"} for i in range(1, 9)]}
+        second = {"query": "two", "source": "all", "rows": [
+            {"identifier": "id8", "title": "T8"}] + [
+            {"identifier": f"id{i}", "title": f"T{i}"} for i in range(9, 17)]}
+        messages = [self.assistant(self.call("c1", "search_literature", {"query": "one"}),
+                                   self.call("c2", "search_literature", {"query": "two"})),
+                    self.results(self.result("c1", first), self.result("c2", second))]
+        host = self.host()
+        ops, _ = self.ops(host, messages)
+        snap = await recovery.get(ops, ui.STATE)
+        branch = snap.value["branches"][0]
+        expected = [f"id{i} · T{i}" for i in range(1, 13)]
+        self.assertEqual(len(branch["notes"]), 12)
+        self.assertEqual(branch["notes"], expected)
+        self.assertEqual(list(branch["citations"]), branch["notes"])
+        self.assertEqual(branch["papers"]["query"], "two")
+
+    async def test_application_scope_never_hydrates_from_history(self):
+        messages = [self.assistant(self.call("c1", "search_literature", {"query": "q"})),
+                    self.results(self.result("c1", {
+                        "query": "q", "source": "all",
+                        "rows": [{"identifier": "id", "title": "T"}]}))]
+        host = self.host()
+        ops, hook = self.ops(host, messages)
+        snap = await recovery.get(ops, ui.graph_setting(ops))
+        self.assertEqual((snap.exists, snap.version, host.sets, hook.calls), (False, 0, 0, 0))
