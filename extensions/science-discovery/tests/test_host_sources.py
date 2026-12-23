@@ -37,7 +37,7 @@ class Sources(unittest.IsolatedAsyncioTestCase):
                         tool='europe-pmc_search')}, unavailable=['pubmed_search']))
 
     async def test_only_migrate_our_managed_flags(self):
-        path = Path('/tmp/science.discovery.native/0.9.244/plugins/research')
+        path = Path('/tmp/science.discovery.native/0.9.261/plugins/research')
         file = path / 'sources_server.py'
         with patch.object(sd, 'SCRIPT', path/'literature/server.py'):
             for extra, valid in ((['--host=arxiv_search'],True),(['--host=unknown'],False),

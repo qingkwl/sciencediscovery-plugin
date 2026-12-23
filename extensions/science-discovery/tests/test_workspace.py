@@ -111,14 +111,14 @@ class Workspace(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(prompt_sd.numeric_record(self.state))
 
     def test_upgrade(self):
-        pkg = Path("/tmp/science.discovery.native/0.9.244/plugins/research")
+        pkg = Path("/tmp/science.discovery.native/0.9.261/plugins/research")
         script = pkg / "literature/server.py"
         with patch.object(setup_sd, "SCRIPT", script):
             for file in (script, pkg / "runtime_server.py", pkg / "sources_server.py"):
                 details = dict(
                     transport="stdio",
                     command=sys.executable,
-                    args=["-I", str(file).replace("0.9.244", "0.9.9")],
+                    args=["-I", str(file).replace("0.9.261", "0.9.9")],
                 )
                 self.assertTrue(setup_sd.owned_prior(details, file))
                 self.assertFalse(
