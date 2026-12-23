@@ -7008,7 +7008,12 @@ class Research:
             target = turn["runner_target"]
             instructions = (
                 f"本会话仅绑定了 Runner {target}。这是独立的隔离工作区。"
-                "仅允许用 run_shell(command) 向此目标提交前台命令，禁止本机 bash、委派和其他工具。"
+                "仅允许用 run_shell 向此目标提交命令，禁止本机 bash、委派和其他工具。"
+                "长任务用 run_shell(command, background=true) 受理为受管后台执行，立即拿到 executionId；"
+                "用 execution_status(executionId, wait_ms) 等待或查询，等待结束不代表命令结束，可再次等待；"
+                "用 execution_logs(executionId, cursor) 增量读日志，截断时从 nextCursor 续读；"
+                "需要中止用 execution_cancel(executionId)，取消后仍须用 execution_status 确认终止状态。"
+                "禁止用 sleep、tail、while 循环等前台命令轮询后台任务状态；禁止把已受理的后台任务重新提交。"
                 "如果用户指定的目标不同，请说明不匹配并停止。执行权限和等待策略由框架管理。"
                 "只报告实际结果，失败后不得切换执行环境或重试。"
                 if target else "本会话 Runner 绑定无效。不要执行命令，提示检查绑定。"

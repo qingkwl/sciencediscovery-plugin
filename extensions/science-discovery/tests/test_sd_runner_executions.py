@@ -448,6 +448,25 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(record["submissionDigest"], "sha256:abc")
             self.assertEqual(record["executionId"], "m2")
 
+    # ---------- 提交 11：绑定会话提示词与受管执行能力一致 ----------
+    async def test_bound_runner_prompt_teaches_background_execution(self):
+        """真机链路：绑定 Runner 的会话是唯一支持 background 的地方，提示词必须教模型用受管后台工具。"""
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class Result:
+            sections: tuple
+
+        self.host.inflight[self.sid] = dict(runner_target="r1", base_only=True, user_query="q",
+                                            request_id="req", trace=[])
+        event = NS(event_input=NS(tools=("run_shell", "execution_status", "execution_logs", "execution_cancel"),
+                                  text="run train.py in background"))
+        out = await self.host.prompt(event, self.ops, AsyncMock(return_value=Result(())))
+        body = out.sections[0].text
+        for keyword in ("background=true", "execution_status", "execution_logs", "execution_cancel"):
+            self.assertIn(keyword, body)
+        self.assertNotIn("仅允许用 run_shell(command) 向此目标提交前台命令", body)
+
     # ---------- 提交 10：绑定会话的受管执行工具注册与门控 ----------
     async def test_bound_session_registers_and_allows_execution_tools(self):
         """绑定 Runner 的会话仍须注册/放行 execution_status、execution_logs、execution_cancel。"""
