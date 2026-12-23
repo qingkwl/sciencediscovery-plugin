@@ -380,9 +380,17 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
         from jiuwenswarm.extensions_v2.webui.schema import validate_root
         report = validate_root(node)
         self.assertTrue(report.ok, report.message)
-        note = extension.executions_card(records, {"a2": {"chunks": [{"cursor": 1, "text": "tick-1"}]}})
+        note = extension.executions_card(records, {"a2": {"chunks": [{"cursor": 1, "stream": "stdout", "text": "tick-1\n"}]}})
         report = validate_root(note)
         self.assertTrue(report.ok, report.message)
+        dumped_note = json.dumps(_walk(note), ensure_ascii=False)
+        self.assertIn("日志（最近）", dumped_note)
+        self.assertIn("tick-1", dumped_note)
+        self.assertNotIn("'cursor'", dumped_note)
+        # 已点 View logs 但任务尚未输出时也有可见反馈，而不是看起来没反应
+        empty = extension.executions_card(records, {"a1": {"chunks": []}})
+        self.assertTrue(validate_root(empty).ok)
+        self.assertIn("暂无输出", json.dumps(_walk(empty), ensure_ascii=False))
         dumped = json.dumps(_walk(node), ensure_ascii=False)
         for state in ("queued", "running", "completed", "failed", "cancelled", "unknown"):
             self.assertIn(state, dumped)
@@ -502,6 +510,53 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
         ops.ui.render.assert_awaited()
         sent = ops.ui.render.await_args.args[0].target
         self.assertEqual((sent.slot_id, sent.instance_key), (extension.AFTER, "req_live"))
+
+    async def test_activity_card_buttons_refresh_clicked_message(self):
+        """点击活动卡按钮后的刷新必须投到点击所在的 AFTER 消息实例，而非固定 reply 键。"""
+        eid = "e_click"
+        runner.save_record(self.b, dict(executionId=eid, commandPreview="echo hi", phase="pending",
+                                        state="running", background=True, session=self.b.session))
+        target = NS(slot_id=extension.AFTER, instance_key="req_clicked",
+                    session_id=self.b.session, package_id=extension.PKG)
+        receipt = NS(accepted=True)
+
+        def event(action_id):
+            return NS(event_input=NS(
+                payload={"action_id": action_id, "args": {}, "data": {}, "node_key": "n1", "revision": 1},
+                target=target,
+            ))
+
+        view = {"chunks": [{"cursor": 1, "stream": "stdout", "text": "hi\n"}], "nextCursor": 1}
+        with patch.object(runner, "logs", return_value=view) as logs:
+            out = await self.host.handle(event("exec_logs_" + eid), self.ops,
+                                         AsyncMock(return_value=receipt))
+        self.assertEqual(out, receipt)
+        logs.assert_called_once()
+        self.host.render_targets.assert_awaited_with(self.ops, [(extension.AFTER, "req_clicked")])
+        self.assertEqual(self.host.exec_log_notes[self.sid][eid]["chunks"][0]["text"], "hi\n")
+        # 取消按钮同样投回被点击的消息实例，并在 Runner 报终态后结算本地回执
+        self.host.render_targets.reset_mock()
+        with patch.object(runner, "cancel", return_value={"id": eid, "state": "running"}) as cancel, \
+             patch.object(runner, "status", return_value={
+                 "id": eid, "state": "cancelled", "finishedAt": "2026-12-23T12:00:00Z"}) as status:
+            out = await self.host.handle(event("exec_cancel_" + eid), self.ops,
+                                         AsyncMock(return_value=receipt))
+        self.assertEqual(out, receipt)
+        cancel.assert_called_once()
+        status.assert_called()
+        self.host.render_targets.assert_awaited_with(self.ops, [(extension.AFTER, "req_clicked")])
+        settled = runner.load_records(self.b.session)[0]
+        self.assertEqual((settled["state"], settled["phase"]), ("cancelled", "settled"))
+        # 目标不是 AFTER 消息实例时退回本轮 turn 的 request_id，不投到摆件键 reply
+        self.host.render_targets.reset_mock()
+        other = NS(slot_id=extension.BAR, instance_key="mode", session_id=self.b.session, package_id=extension.PKG)
+        with patch.object(runner, "logs", return_value=view):
+            await self.host.handle(NS(event_input=NS(
+                payload={"action_id": "exec_logs_" + eid, "args": {}, "data": {}, "node_key": "n1", "revision": 1},
+                target=other,
+            )), self.ops, AsyncMock(return_value=receipt))
+        self.host.render_targets.assert_awaited_with(
+            self.ops, [(extension.AFTER, self.turn["request_id"])])
 
     # ---------- 提交 10：绑定会话的受管执行工具注册与门控 ----------
     async def test_bound_session_registers_and_allows_execution_tools(self):

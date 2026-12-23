@@ -175,10 +175,13 @@ def executions_card(records, log_notes=None):
         if state == "unknown":
             parts.append(muted("状态未验证，请勿重新提交。用 execution_status 查询，等待 Runner 恢复。"))
         note = log_notes.get(eid)
-        if note:
+        if note is not None:
             chunks = note.get("chunks") or []
             if chunks:
-                parts.append(muted("日志（最近）：" + " | ".join(str(c) for c in chunks[-3:])[:300]))
+                texts = [str(c.get("text", "")) if isinstance(c, dict) else str(c) for c in chunks[-3:]]
+                parts.append(muted("日志（最近）：" + " | ".join(t.strip() for t in texts)[:300]))
+            else:
+                parts.append(muted("日志（最近）：暂无输出，任务可能仍在排队。"))
             if note.get("truncated") or note.get("retentionTruncated"):
                 parts.append(muted("日志被截断，模型可用 execution_logs 从 nextCursor 续读。"))
         items.append(column(*parts, gap="sm"))
@@ -5171,13 +5174,34 @@ class Research:
                     await asyncio.to_thread(sd_runner.cancel, b, eid)
                 except (OSError, ValueError):
                     pass  # keep the receipt; the card refreshes on next render
+                # Bounded wait for the terminal state, then settle the local
+                # receipt so the refreshed card shows cancelled, not stale queued.
+                try:
+                    deadline = time.monotonic() + 5
+                    delay = 0.2
+                    while time.monotonic() < deadline:
+                        view = await asyncio.to_thread(sd_runner.status, b, eid)
+                        if view.get("state") in sd_runner.TERMINAL:
+                            break
+                        await asyncio.sleep(delay)
+                        delay = min(delay * 2, 1.0)
+                except (OSError, ValueError):
+                    pass
+                try:
+                    await asyncio.to_thread(sd_runner.reconcile, b)
+                except (OSError, ValueError):
+                    pass
             else:
                 try:
                     view = await asyncio.to_thread(sd_runner.logs, b, eid, 0)
                     self.exec_log_notes.setdefault(sid, {})[eid] = view
                 except (OSError, ValueError):
                     self.exec_log_notes.setdefault(sid, {}).pop(eid, None)
-            await self.render_targets(ops, [(AFTER, SLOTS[AFTER])])
+            target = event.event_input.target
+            anchor = (target.instance_key
+                      if target.slot_id == AFTER and target.instance_key
+                      else (running or {}).get("request_id") or SLOTS[AFTER])
+            await self.render_targets(ops, [(AFTER, anchor)])
             return receipt
         if key == "pick_off":
             self.study_controls.pop(sid, None)
