@@ -278,6 +278,22 @@ def logs(b, execution_id, cursor=0):
     return data
 
 
+def cancel(b, execution_id):
+    """POST /shell-executions/:id/cancel with owner query params."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", execution_id):
+        raise ValueError("invalid execution id")
+    route = "/shell-executions/{}/cancel?sessionId={}&agentId=desktop".format(execution_id, b.session)
+    try:
+        data, _ = request(b, route, dict())
+    except ValueError as exc:
+        if "failed: 404" in str(exc):
+            raise ValueError("EXECUTION_NOT_FOUND: " + execution_id) from exc
+        raise
+    if data.get("executionId") != execution_id:
+        raise ValueError("EXECUTION_NOT_FOUND: " + execution_id)
+    return data
+
+
 def reconcile(b):
     """Restart reconciliation: query-only, never resubmit.
 

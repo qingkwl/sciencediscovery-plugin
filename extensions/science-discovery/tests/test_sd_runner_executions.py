@@ -289,6 +289,75 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("未绑定", result["error"])
         self.ops.tool.call.assert_not_awaited()
 
+    # ---------- 提交 6：execution_status/logs/cancel 三工具（J4/D1/D6） ----------
+    async def test_execution_status_wait_budget_copy(self):
+        """J4：无 id 列本会话受理记录、wait_ms 等待终态、wait 结束文案。"""
+        # 无 id：列本地受理表
+        with patch.object(runner, "load_records", return_value=[dict(
+                executionId="e1", state="running", phase="pending", commandPreview="pwd")]):
+            result = await agent_tools.invoke(self.host, self.ops, "execution_status", dict())
+            self.assertIn("executions", result)
+            self.assertEqual(result["executions"][0]["executionId"], "e1")
+        # 带 id + wait_ms：等到终态
+        views = iter([dict(executionId="e2", state="running"),
+                      dict(executionId="e2", state="completed", outcome="success")])
+        with patch.object(runner, "status", side_effect=lambda b, eid: next(views)):
+            result = await agent_tools.invoke(self.host, self.ops, "execution_status", dict(
+                executionId="e2", wait_ms=500))
+            self.assertEqual(result["state"], "completed")
+        # wait_ms 预算到期：waitExpired + 「wait 结束不等于命令结束」文案
+        with patch.object(runner, "status", side_effect=lambda b, eid: dict(
+                executionId="e2", state="running")):
+            result = await agent_tools.invoke(self.host, self.ops, "execution_status", dict(
+                executionId="e2", wait_ms=0))
+            self.assertEqual(result["state"], "running")
+            self.assertTrue(result.get("waitExpired"))
+            self.assertIn("wait 结束", result.get("hint", ""))
+
+    async def test_execution_logs_tool(self):
+        """C4/C6：execution_logs 游标增量读、截断提示续读。"""
+        with patch.object(runner, "logs", return_value=dict(
+                chunks=["line1", "line2"], nextCursor=42, truncated=True)):
+            result = await agent_tools.invoke(self.host, self.ops, "execution_logs", dict(
+                executionId="e2", cursor=40))
+            self.assertEqual(result["chunks"], ["line1", "line2"])
+            self.assertEqual(result["nextCursor"], 42)
+            self.assertTrue(result["truncated"])
+            self.assertIn("cursor", json.dumps(result, ensure_ascii=False))
+        # EXECUTION_NOT_FOUND 透传
+        with patch.object(runner, "logs", side_effect=ValueError("EXECUTION_NOT_FOUND: e2")):
+            result = await agent_tools.invoke(self.host, self.ops, "execution_logs", dict(
+                executionId="e2"))
+            self.assertIn("EXECUTION_NOT_FOUND", str(result))
+        # 游标越界拒绝
+        result = await agent_tools.invoke(self.host, self.ops, "execution_logs", dict(
+            executionId="e2", cursor=-1))
+        self.assertIn("error", result)
+
+    async def test_execution_cancel_waits_terminal(self):
+        """D1/D2：取消后等终态、审计提示。"""
+        # cancel 端点函数：POST /shell-executions/:id/cancel
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(
+                status=200, read=lambda n=65536: json.dumps(
+                    dict(executionId="e2", state="cancelled", requestedAt="t")).encode())
+            data = runner.cancel(self.b, "e2")
+            self.assertEqual(data["state"], "cancelled")
+            method, route = Conn.return_value.request.call_args.args[0], \
+                Conn.return_value.request.call_args.args[1]
+            self.assertEqual(method, "POST")
+            self.assertIn("/shell-executions/e2/cancel", route)
+            self.assertIn("sessionId=" + self.b.session, route)
+        # 工具面：取消后轮询到终态返回 + 审计提示
+        views = iter([dict(executionId="e2", state="cancelling"),
+                      dict(executionId="e2", state="cancelled", finishedAt="t2")])
+        with patch.object(runner, "cancel", return_value=dict(executionId="e2", state="cancelling")), \
+             patch.object(runner, "status", side_effect=lambda b, eid: next(views)):
+            result = await agent_tools.invoke(self.host, self.ops, "execution_cancel", dict(
+                executionId="e2"))
+            self.assertEqual(result["state"], "cancelled")
+            self.assertIn("execution_status", json.dumps(result, ensure_ascii=False))
+
 
 if __name__ == "__main__":
     unittest.main()
