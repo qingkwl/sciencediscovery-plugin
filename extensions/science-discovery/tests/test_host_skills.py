@@ -210,6 +210,51 @@ class Skills(unittest.IsolatedAsyncioTestCase):
         )
 
 
+    async def test_second_import_is_idempotent(self):
+        from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock, patch
+
+        skills = sorted(
+            p.name for p in (setup_sd.PACKAGE / "resources/skills").iterdir()
+            if (p / "SKILL.md").is_file()
+        )
+        experts = sorted(
+            p.name for p in (setup_sd.PACKAGE / "resources/experts").glob("sd-*")
+        )
+        self.assertEqual(len(skills), 17)
+        self.assertEqual(len(experts), 9)
+        catalog = [
+            dict(name=n, installed=True, enabled=(n != "report-writer"), source="local")
+            for n in skills
+        ]
+        templates = [dict(id=n, installed=True) for n in experts]
+        calls = []
+
+        @asynccontextmanager
+        async def gateway():
+            async def rpc(method, args):
+                calls.append((method, args))
+                if method == "skills.list":
+                    return dict(skills=catalog)
+                if method == "agent_templates.list":
+                    return dict(templates=templates)
+                raise AssertionError(method)
+            yield rpc
+
+        with patch.object(setup_sd, "local_gateway", gateway), \
+                patch.object(setup_sd, "connect_service", AsyncMock(return_value="connected")), \
+                patch.object(setup_sd, "host_sources", AsyncMock(return_value=None)), \
+                patch.object(setup_sd, "health", AsyncMock(return_value="ok")):
+            results = await setup_sd.import_resources()
+        self.assertEqual([m for m, _ in calls], ["skills.list", "agent_templates.list"])
+        self.assertEqual(results["skills"], [])
+        self.assertEqual(results["experts"], [])
+        self.assertEqual(results["failed"], [])
+        self.assertEqual(results["disabledSkills"], ["report-writer"])
+        self.assertEqual(results["reused"], {n: n for n in skills})
+        self.assertEqual(results["reusedExperts"], {n: n for n in experts})
+        self.assertEqual(len(results["skipped"]), len(skills) + len(experts))
+
 class DisabledByDefault(unittest.IsolatedAsyncioTestCase):
     DISABLED = ("creative-material-design", "assessment-screening", "insight-aggregator")
 
