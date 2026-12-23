@@ -436,3 +436,119 @@ class SocksPreset(unittest.TestCase):
         self.assertIn("HTTP 代理", message)
         self.assertIn("离线依赖包", message)
         self.assertNotIn("private.example", message)
+
+    @staticmethod
+    def _run(calls, present=False):
+        def fake(cmd, limit=30):
+            calls.append(list(cmd))
+            if "-c" in cmd and "import socks" in cmd:
+                return present
+            return True
+
+        return fake
+
+    def test_prepare_presets_socks_before_pip(self):
+        import os
+        for proxy in ("HTTPS_PROXY", "ALL_PROXY"):
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                env.directory(root, sys.executable).mkdir(parents=True)
+                calls = []
+                preset = []
+                def install(envdir, preset=preset, calls=calls):
+                    preset.append(True)
+                    calls.append(["install_socks"])
+                with patch.dict(os.environ, {proxy: "socks5://127.0.0.1:1080"}, clear=True), \
+                     patch.object(env, "works", side_effect=[False, True]), \
+                     patch.object(env, "run", side_effect=self._run(calls)), \
+                     patch.object(env, "install_socks", side_effect=install) as socks:
+                    self.assertEqual(env.prepare(root), "private")
+                socks.assert_called_once()
+                positions = [i for i, c in enumerate(calls) if "install_socks" in c]
+                pip = next(i for i, c in enumerate(calls) if "install" in c and "--require-hashes" in c)
+                self.assertEqual(len(positions), 1)
+                self.assertLess(positions[0], pip)
+
+    def test_prepare_skips_socks_when_present_or_unproxied_or_offline(self):
+        import os
+        cases = [
+            ({"HTTPS_PROXY": "socks5://127.0.0.1:1080"}, True, False, None),
+            ({"HTTPS_PROXY": "http://127.0.0.1:7890"}, False, False, None),
+            ({"HTTPS_PROXY": "socks5://127.0.0.1:1080"}, False, True, True),
+        ]
+        for environ, socks_present, manual, wheelhouse in cases:
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                env.directory(root, sys.executable).mkdir(parents=True)
+                env.manual_directory(root).mkdir(parents=True)
+                calls = []
+                extra = {}
+                if wheelhouse:
+                    extra = dict(dataset=True, manual=True, wheelhouse=root)
+                with patch.dict(os.environ, environ, clear=True), \
+                     patch.object(env, "works", side_effect=[True] if manual else [False, True]), \
+                     patch.object(env, "run", side_effect=self._run(calls, socks_present)), \
+                     patch.object(env, "install_socks") as socks:
+                    env.prepare(root, **extra)
+                socks.assert_not_called()
+
+    def test_install_socks_extracts_verified_wheel(self):
+        import subprocess
+        import sys as _sys
+        with tempfile.TemporaryDirectory() as folder:
+            envdir = Path(folder) / "venv"
+            target = envdir / "lib" / f"python{_sys.version_info[0]}.{_sys.version_info[1]}" / "site-packages"
+            target.mkdir(parents=True)
+            env.install_socks(envdir)
+            self.assertTrue((target / "socks.py").is_file())
+            probe = subprocess.run(
+                [_sys.executable, "-I", "-c",
+                 "import sys; sys.path.insert(0, sys.argv[1]); import socks; print(socks.PROXY_TYPE_SOCKS5)",
+                 str(target)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_bad_or_missing_socks_wheel_fails_closed(self):
+        import os
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            missing = root / "missing.whl"
+            bad = root / "bad.whl"
+            bad.write_bytes(b"not a wheel")
+            for wheel in (missing, bad):
+                calls = []
+                with patch.dict(os.environ, {"HTTPS_PROXY": "socks5://127.0.0.1:1080"}, clear=True), \
+                     patch.object(env, "works", side_effect=[False, True]), \
+                     patch.object(env, "run", side_effect=self._run(calls)), \
+                     patch.object(env, "SOCKS_WHEEL", wheel):
+                    with self.assertRaisesRegex(RuntimeError, "^socks$"):
+                        env.prepare(root)
+                self.assertFalse((env.directory(root, sys.executable) / ".verified").exists())
+
+    def test_run_passes_all_proxy_without_leaking_others(self):
+        import os
+        import subprocess
+        seen = {}
+        def fake(cmd, env=None, **kwargs):
+            seen.update(env)
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+        environ = {
+            "ALL_PROXY": "socks5://127.0.0.1:1080",
+            "all_proxy": "socks5://127.0.0.1:1080",
+            "HTTPS_PROXY": "http://127.0.0.1:7890",
+            "NO_PROXY": "localhost",
+            "PIP_INDEX_URL": "https://private.example/simple",
+            "PYTHONPATH": "/tmp/private",
+            "OPENAI_API_KEY": "private",
+        }
+        with patch.dict(os.environ, environ, clear=True), \
+             patch.object(env.subprocess, "run", side_effect=fake):
+            self.assertTrue(env.run(["true"]))
+        self.assertEqual(seen.get("ALL_PROXY"), "socks5://127.0.0.1:1080")
+        self.assertEqual(seen.get("all_proxy"), "socks5://127.0.0.1:1080")
+        self.assertEqual(seen.get("HTTPS_PROXY"), "http://127.0.0.1:7890")
+        self.assertEqual(seen.get("NO_PROXY"), "localhost")
+        self.assertEqual(seen.get("PIP_CONFIG_FILE"), os.devnull)
+        for blocked in ("PIP_INDEX_URL", "PYTHONPATH", "OPENAI_API_KEY"):
+            self.assertNotIn(blocked, seen)

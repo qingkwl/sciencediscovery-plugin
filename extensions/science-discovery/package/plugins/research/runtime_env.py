@@ -23,6 +23,13 @@ DATA_LOCK = HERE / "dataset-requirements.txt"
 # archive can never silently turn a self-contained install into a pip install.
 BUNDLE = ""
 
+# pip reaches a SOCKS proxy through requests/urllib3, which needs PySocks before
+# the first download can start. The wheel ships with the plugin, is verified
+# against this digest and is unpacked only into the plugin's own private venv.
+SOCKS_WHEEL = HERE / "wheels" / "PySocks-1.7.1-py3-none-any.whl"
+SOCKS_SHA256 = "2725bd0a9925919b9b51739eea5f9e2bae91e83288108a9ad338b2e3a4435ee5"
+SOCKS_PROXIES = {"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"}
+
 
 def bundled_directory(root):
     return root / "bundles" / BUNDLE
@@ -238,6 +245,7 @@ def run(cmd, limit=30):
             "LC_ALL",
             "HTTPS_PROXY",
             "HTTP_PROXY",
+            "ALL_PROXY",
             "NO_PROXY",
             "SSL_CERT_FILE",
         }
@@ -284,6 +292,45 @@ def selected_dataset(root):
     return directory(root, sys.executable, True)
 
 
+def socks_proxies():
+    return [
+        value for key, value in os.environ.items()
+        if key.upper() in SOCKS_PROXIES and value.strip().lower().startswith("socks")
+    ]
+
+
+def site_packages(env):
+    if os.name == "nt":
+        return env / "Lib" / "site-packages"
+    found = sorted(env.glob("lib/python*/site-packages"))
+    if len(found) == 1:
+        return found[0]
+    return env / "lib" / f"python{sys.version_info[0]}.{sys.version_info[1]}" / "site-packages"
+
+
+def install_socks(env):
+    """Place PySocks inside pip's own prefix before pip reaches a SOCKS proxy."""
+    import zipfile
+
+    wheel = SOCKS_WHEEL
+    if (wheel.is_symlink() or not wheel.is_file() or wheel.stat().st_size > 256 * 1024
+            or hashlib.sha256(wheel.read_bytes()).hexdigest() != SOCKS_SHA256):
+        raise RuntimeError("socks")
+    target = site_packages(env)
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with zipfile.ZipFile(wheel) as z:
+        for item in z.infolist():
+            if item.is_dir():
+                continue
+            parts = item.filename.split("/")
+            if (item.filename.endswith(".pth") or ".data/" in item.filename
+                    or any(p in ("", ".", "..") or "\\" in p or ":" in p for p in parts)):
+                raise RuntimeError("socks")
+            path = target.joinpath(*parts)
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.write_bytes(z.read(item))
+
+
 def prepare_dataset(root):
     if BUNDLE:
         prepare_bundle(root)
@@ -323,6 +370,10 @@ def prepare(root, host=sys.executable, *, dataset=False, manual=False, wheelhous
             [str(exe), "-I", "-c", "import sys; assert sys.prefix != sys.base_prefix"]
         ):
             raise RuntimeError("isolation")
+        if wheelhouse is None and socks_proxies() and not run(
+            [str(exe), "-I", "-c", "import socks"]
+        ):
+            install_socks(env)
         if run([str(exe), "-I", "-m", "ensurepip", "--upgrade"], 60):
             pip = [str(exe), "-I", "-m", "pip", "--isolated"]
         else:
