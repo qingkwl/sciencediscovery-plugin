@@ -256,3 +256,42 @@ def change(state, key):
     branch = state["branches"][state["active"]]
     lab.withdraw(branch, branch["notes"].index(note))
     return True
+
+
+def version_token(state, version):
+    """Bind a removal card to this exact version revision and branch."""
+    payload = (state["active"], version["id"], version["sha"], version["turn"])
+    return digest(str(payload))[:32]
+
+
+def version_change(state, key):
+    """Two-step confirmation for deleting a version record (D7).
+
+    Mirrors change(): ask arms a 180s nonce, only the confirmed card may
+    remove, and the outcome is reported honestly — a delete that did not
+    happen (wrong branch, last record, stale token) returns False.
+    """
+    from uuid import uuid4
+    import time
+
+    versions = state.get("versions", [])
+    if state.get("page") != "versions" or not versions:
+        return False
+    version = next((v for v in versions if v["id"] == state.get("version")), None)
+    if not version:
+        return False
+    token = version_token(state, version)
+    pending = state.pop("version_confirmation", None)
+    if key == "version_cancel":
+        return True
+    if key == "version_ask_" + token:
+        if version["branch"] != state["active"] or len(versions) <= 1:
+            return False
+        state["version_confirmation"] = dict(token=token, nonce=uuid4().hex,
+                                              expires=time.time()+180)
+        return True
+    if (not pending or pending["token"] != token or pending["expires"] < time.time()
+            or key != "version_remove_" + pending["nonce"]):
+        return False
+    from . import lab
+    return lab.remove_version(state, version["id"])

@@ -393,6 +393,28 @@ def restore(state, version_id):
     return True
 
 
+def remove_version(state, version_id):
+    """Delete one version record from the active branch, honestly.
+
+    Mirrors the upstream memory-graph delete contract: the caller learns the
+    real outcome (False = nothing was removed) instead of a success mask.
+    The projected graph is derived from ``versions`` by memory.project, so the
+    node and its edges disappear on the next rebuild. Remaining versions keep
+    their frozen references — a report citing the deleted id reads back with
+    "not found", exactly like an evidence note withdrawn today.
+    """
+    versions = state.get("versions", [])
+    v = next((x for x in versions if x["id"] == version_id), None)
+    if not v or v.get("branch") != state["active"] or len(versions) <= 1:
+        return False
+    versions.remove(v)
+    state.pop("version", None)
+    state["detail"] = "read"
+    if state.get("memory_center") == "v" + str(version_id):
+        state["memory_center"] = "b" + str(state["active"])
+    return True
+
+
 def experiment_goal(design):
     """Remove the linked tree context from a display title, never the prompt."""
     goal = design["objective"]

@@ -1835,6 +1835,32 @@ def view(slot, state, image_url=None, files=None, preview=None, results=None):
                         },
                     )
                 )
+        # D7: version removal — same two-step confirmation as evidence
+        # withdrawal. Only the active branch's non-final version is offered.
+        if (state.get("detail", "read") == "read" and v["branch"] == state["active"]
+                and len(versions) > 1):
+            from . import report_refs as refs
+            token = refs.version_token(state, v)
+            pending = state.get("version_confirmation") or {}
+            if (pending.get("token") == token and pending.get("expires", 0) >= time.time()
+                    and pending.get("nonce")):
+                details.extend([
+                    card(column(
+                        text("删除这个版本？", strong=True),
+                        muted("仅从本会话当前分支移除该记录。引用它的报告会显示「未找到」，"
+                              "其余版本与分支结构保留。"),
+                        row(action("取消", "version_cancel"),
+                            action("删除", "version_remove_" + pending["nonce"],
+                                   color="danger", variant="solid"), justify="end"),
+                        gap="sm",
+                    )),
+                ])
+            else:
+                state.pop("version_confirmation", None)
+                details.append(row(
+                    action("删除这个版本", "version_ask_" + token, type="text", danger=True),
+                    justify="end",
+                ))
         return panel(
             section(f"成果版本　已保存 {len(versions)} / {lab.VERSION_LIMIT}", export),
             control,
@@ -3701,7 +3727,11 @@ def update(state, key, value):
     if key.startswith("source_"):
         from . import report_refs
         return report_refs.change(state, key)
+    if key.startswith(("version_ask_", "version_remove_", "version_cancel")):
+        from . import report_refs
+        return report_refs.version_change(state, key)
     state.pop("source_confirmation", None)
+    state.pop("version_confirmation", None)
     if key in ("shelf_previous", "shelf_next"):
         state["shelf_offset"] = max(0, min(9, state.get("shelf_offset", 0)
                                             + (3 if key == "shelf_next" else -3)))
