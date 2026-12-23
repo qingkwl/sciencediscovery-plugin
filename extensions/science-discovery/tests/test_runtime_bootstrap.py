@@ -340,6 +340,8 @@ class NumericalRuntime(unittest.TestCase):
     def test_diagnostic_never_exposes_pip_output(self):
         for log, code in (
             ("ERROR: ProxyError https://private.example/a", "proxy"),
+            ("ERROR: Could not install packages due to an OSError: Missing dependencies for SOCKS support.", "socks"),
+            ("Using SOCKS proxy for pip download", "socks"),
             ("CERTIFICATE_VERIFY_FAILED", "certificate"),
             ("Temporary failure resolving", "network"),
             ("No matching distribution found", "wheel"),
@@ -425,3 +427,12 @@ class SocksPreset(unittest.TestCase):
             self.assertFalse(".data/" in name or name.endswith(".pth"), name)
         build = (base / "build.py").read_text(encoding="utf-8")
         self.assertIn('".whl"', build)
+
+    def test_socks_explain_offers_http_proxy_or_offline(self):
+        self.assertEqual(env.classify("Missing dependencies for SOCKS support."), "socks")
+        self.assertEqual(env.classify("ERROR: ProxyError https://private.example/a"), "proxy")
+        message = env.explain(RuntimeError("socks"))
+        self.assertIn("socks", message)
+        self.assertIn("HTTP 代理", message)
+        self.assertIn("离线依赖包", message)
+        self.assertNotIn("private.example", message)
