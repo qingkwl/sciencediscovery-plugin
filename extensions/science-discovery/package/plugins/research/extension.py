@@ -7131,8 +7131,17 @@ class Research:
         targets = {tool_target(c) for c in calls}
         owner = self.inflight.get(self.sid(ops))
         if (owner and "runner_target" in owner) or sd_runner.binding(self.sid(ops)) is not None:
-            if (not owner or not owner.get("runner_target") or len(calls) != 1
-                    or calls[0].tool_name != "run_shell"):
+            # A bound session never falls back to local bash. Local shell/file
+            # tools stay blocked, but the managed-execution observer/controller
+            # tools (J lane) remain callable on the bound Runner.
+            runner_calls = (
+                len(calls) == 1
+                and calls[0].tool_name == "run_shell"
+            ) or (
+                bool(calls)
+                and all(c.tool_name in agent_tools.RUNNER_OBSERVERS for c in calls)
+            )
+            if not owner or not owner.get("runner_target") or not runner_calls:
                 return tuple(ToolCallEventOutput(c.tool_call_id, text="已绑定独立 Runner，禁止本地回退和批量执行。未执行。")
                              for c in calls)
         if owner and owner.get("conversation_only") and targets.intersection(agent_tools.NAMES):

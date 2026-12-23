@@ -412,6 +412,81 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
             payload = json.loads(Conn.return_value.request.call_args.args[2])
             self.assertNotIn("executionTimeoutMs", payload)
 
+    # ---------- 提交 9：真机协议对齐（Runner ManagedExecution 用 id） ----------
+    def test_runner_managed_execution_id_field(self):
+        """真机实测：Runner 返回 {id: ...}，status/cancel 读取 id 而不是 executionId。"""
+        managed = dict(id="m1", state="completed", outcome="succeeded",
+                       queuedAt="2026-12-23T07:36:33.958Z", finishedAt="2026-12-23T07:36:34.985Z")
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(status=200, read=lambda n=65536: json.dumps(managed).encode())
+            data = runner.status(self.b, "m1")
+            self.assertEqual(data["id"], "m1")
+            self.assertEqual(data["state"], "completed")
+            # 缺 id 或缺匹配仍判 404 语义
+            Conn.return_value.getresponse.return_value = NS(status=200, read=lambda n=65536: json.dumps(
+                dict(id="other", state="running")).encode())
+            with self.assertRaises(ValueError) as ctx:
+                runner.status(self.b, "m1")
+            self.assertIn("EXECUTION_NOT_FOUND", str(ctx.exception))
+            Conn.return_value.getresponse.return_value = NS(status=200, read=lambda n=65536: json.dumps(
+                dict(state="running")).encode())
+            with self.assertRaises(ValueError):
+                runner.status(self.b, "m1")
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(status=202, read=lambda n=65536: json.dumps(
+                dict(id="m1", state="cancelled")).encode())
+            data = runner.cancel(self.b, "m1")
+            self.assertEqual(data["state"], "cancelled")
+
+    def test_submit_reads_receipt_request_digest(self):
+        """真机实测：受理响应 requestDigest 在 receipt.requestDigest 里。"""
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(status=202, read=lambda n=65536: json.dumps(dict(
+                id="m2", state="queued", queuedAt="2026-12-23T07:40:31.297Z",
+                receipt=dict(revision=1, requestDigest="sha256:abc", acceptedAt="2026-12-23T07:40:31.297Z"))).encode())
+            record = runner.submit(self.b, "m2", "echo hi", background=True)
+            self.assertEqual(record["submissionDigest"], "sha256:abc")
+            self.assertEqual(record["executionId"], "m2")
+
+    # ---------- 提交 10：绑定会话的受管执行工具注册与门控 ----------
+    async def test_bound_session_registers_and_allows_execution_tools(self):
+        """绑定 Runner 的会话仍须注册/放行 execution_status、execution_logs、execution_cancel。"""
+        import uuid as _uuid
+        from types import SimpleNamespace as NS2
+        ns = NS2(tool=NS2(register=AsyncMock()), session_context=NS2(session_id=self.b.session, metadata={}))
+        with patch.object(agent_tools, "SPECS", agent_tools.SPECS):
+            await agent_tools.register(ns, runner_only=True)
+        spec = ns.tool.register.await_args_list[0].args[0]
+        registered = {c.args[0].card.name for c in ns.tool.register.await_args_list}
+        self.assertIn("run_shell", registered)
+        self.assertIn("execution_status", registered)
+        self.assertIn("execution_logs", registered)
+        self.assertIn("execution_cancel", registered)
+        self.assertNotIn("search_literature", registered)
+        # 门控：绑定会话中 execution_status 单条调用必须放行、两个执行工具同批也放行
+        self.host.ops_ctx = None
+        self.host.inflight[self.sid] = dict(runner_target="r1", base_only=True, user_query="q",
+                                            request_id="req", trace=[])
+
+        async def _state_get(_ref):
+            return NS(exists=False, version=0)
+
+        from types import SimpleNamespace as NS3
+        gate_ops = NS3(session_context=self.ops.session_context,
+                       state=NS3(get=_state_get),
+                       tool=self.ops.tool)
+        downstream = AsyncMock(return_value=(extension.ToolCallEventOutput("s1", text="ok"),))
+        call = NS(tool_call_id="s1", tool_name="execution_status", arguments="{}")
+        out = await self.host.call(NS(event_input=[call]), gate_ops, downstream)
+        downstream.assert_awaited()
+        self.assertEqual(out[0].text, "ok")
+        # 绑定会话仍禁止本地回退：单条 bash 被拒
+        blocked = AsyncMock()
+        bash_call = NS(tool_call_id="b1", tool_name="bash", arguments="{}")
+        out = await self.host.call(NS(event_input=[bash_call]), gate_ops, blocked)
+        blocked.assert_not_awaited()
+        self.assertIn("已绑定独立 Runner", out[0].text)
+
 
 def _walk(node):
     """Flatten an extension UI node tree for structural assertions."""

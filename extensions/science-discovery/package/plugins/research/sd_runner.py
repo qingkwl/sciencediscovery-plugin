@@ -238,11 +238,17 @@ def submit(b, execution_id, command, background=True, execution_timeout_ms=None)
     if execution_timeout_ms is not None:
         payload["executionTimeoutMs"] = execution_timeout_ms
     data, code = request(b, "/shell-executions", payload)
+    receipt = data.get("receipt") if isinstance(data.get("receipt"), dict) else {}
     record = dict(executionId=execution_id, commandPreview=command[:200], commandDigest=command_digest(command),
                   workspaceKey=b.session, session=b.session, agentId="desktop", background=background,
                   queuedAt=data.get("queuedAt"), acceptedAt=datetime.now(timezone.utc).isoformat(),
-                  submissionDigest=data.get("requestDigest"), phase="pending", state=data.get("state", "queued"))
+                  submissionDigest=receipt.get("requestDigest"), phase="pending", state=data.get("state", "queued"))
     return save_record(b, record)
+
+
+def _same_execution(data, execution_id):
+    """Runner managed records use `id` (ManagedExecution); accept legacy executionId."""
+    return data.get("id") == execution_id or data.get("executionId") == execution_id
 
 
 def status(b, execution_id):
@@ -256,7 +262,7 @@ def status(b, execution_id):
         if "failed: 404" in str(exc):
             raise ValueError("EXECUTION_NOT_FOUND: " + execution_id) from exc
         raise
-    if data.get("executionId") != execution_id:
+    if not _same_execution(data, execution_id):
         raise ValueError("EXECUTION_NOT_FOUND: " + execution_id)
     return data
 
@@ -289,7 +295,7 @@ def cancel(b, execution_id):
         if "failed: 404" in str(exc):
             raise ValueError("EXECUTION_NOT_FOUND: " + execution_id) from exc
         raise
-    if data.get("executionId") != execution_id:
+    if not _same_execution(data, execution_id):
         raise ValueError("EXECUTION_NOT_FOUND: " + execution_id)
     return data
 
