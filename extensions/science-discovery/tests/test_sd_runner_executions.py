@@ -489,6 +489,20 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(calls, "bound turn completion must render the activity card")
         self.assertEqual(calls[0].args[1], [(extension.AFTER, req)])
 
+    async def test_ready_after_rerenders_card_for_bound_session(self):
+        """绑定会话回复落地/页面刷新时 ui.ready 必须触发 AFTER 重渲染，活动卡才会显示。"""
+        runner.save_record(self.b, dict(executionId="e2", commandPreview="sleep 2", phase="pending",
+                                        state="running", background=True, session=self.b.session))
+        ops = NS(session_context=NS(session_id=self.b.session, metadata={}), ui=NS(render=AsyncMock()))
+        target = NS(slot_id=extension.AFTER, instance_key="req_live", session_id=self.b.session, package_id="")
+        event = NS(event_input=NS(target=target))
+        with patch.object(extension.recovery, "get", AsyncMock(return_value=NS(exists=False, version=0))):
+            out = await self.host.ready(event, ops, AsyncMock(return_value="ready"))
+        self.assertEqual(out, "ready")
+        ops.ui.render.assert_awaited()
+        sent = ops.ui.render.await_args.args[0].target
+        self.assertEqual((sent.slot_id, sent.instance_key), (extension.AFTER, "req_live"))
+
     # ---------- 提交 10：绑定会话的受管执行工具注册与门控 ----------
     async def test_bound_session_registers_and_allows_execution_tools(self):
         """绑定 Runner 的会话仍须注册/放行 execution_status、execution_logs、execution_cancel。"""
