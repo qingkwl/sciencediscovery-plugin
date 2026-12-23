@@ -151,7 +151,7 @@ def review_text(value, limit=None):
 
 
 STATE_COLORS = {"queued": "default", "running": "processing", "completed": "success",
-                "failed": "error", "cancelled": "warning", "unknown": "magenta"}
+                "failed": "error", "cancelled": "warning", "unknown": "error"}
 
 
 def executions_card(records, log_notes=None):
@@ -167,7 +167,7 @@ def executions_card(records, log_notes=None):
         stamp = (when[:19].replace("T", " ") + "Z") if when else ""
         buttons = [action("View logs", "exec_logs_" + eid, type="text", icon="terminal")]
         if r.get("phase") != "settled" and state not in ("completed", "failed", "cancelled"):
-            buttons.append(action("Cancel", "exec_cancel_" + eid, type="text", icon="x-circle"))
+            buttons.append(action("Cancel", "exec_cancel_" + eid, type="text", icon="circle-x"))
         line = row(tag(state, STATE_COLORS.get(state, "default")),
                    text(r.get("commandPreview") or eid, size="small"),
                    muted(stamp), *buttons, wrap=True, justify="between")
@@ -181,7 +181,7 @@ def executions_card(records, log_notes=None):
                 parts.append(muted("日志（最近）：" + " | ".join(str(c) for c in chunks[-3:])[:300]))
             if note.get("truncated") or note.get("retentionTruncated"):
                 parts.append(muted("日志被截断，模型可用 execution_logs 从 nextCursor 续读。"))
-        items.append(column(*parts, gap="xs"))
+        items.append(column(*parts, gap="sm"))
     return card(section("后台执行", tag("Runner 受管")), column(*items, gap="sm"))
 
 

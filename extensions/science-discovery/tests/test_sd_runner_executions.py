@@ -376,6 +376,13 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
                  phase="pending", note="状态未验证，不重放，等 Runner 恢复后用 execution_status 查询。"),
         ]
         node = extension.executions_card(records)
+        # 真机实测：宿主 schema 只接受 Box.gap ∈ none/sm/md/lg，xs 会让整个 AFTER 报 invalid Box.gap
+        from jiuwenswarm.extensions_v2.webui.schema import validate_root
+        report = validate_root(node)
+        self.assertTrue(report.ok, report.message)
+        note = extension.executions_card(records, {"a2": {"chunks": [{"cursor": 1, "text": "tick-1"}]}})
+        report = validate_root(note)
+        self.assertTrue(report.ok, report.message)
         dumped = json.dumps(_walk(node), ensure_ascii=False)
         for state in ("queued", "running", "completed", "failed", "cancelled", "unknown"):
             self.assertIn(state, dumped)
