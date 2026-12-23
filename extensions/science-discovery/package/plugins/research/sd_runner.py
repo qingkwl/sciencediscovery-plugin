@@ -144,6 +144,107 @@ def dispatch(b, command, operation):
         return dict(error="RUNNER_RESULT_UNKNOWN", operationId=operation, retry=False)
 
 
+# --- Managed background executions (J lane, 0.9.261) ---
+# Receipt-intent persistence mirrors the upstream SAVEPOINT recovery_intent
+# semantics: submit is persisted, restart reconciliation only queries and
+# never resubmits, cancelled records are settled, unknown stays unknown.
+
+EXEC_FIELDS = ("executionId commandPreview commandDigest workspaceKey session agentId "
+               "background queuedAt acceptedAt submissionDigest phase state outcome finishedAt "
+               "observedAt timeoutMs").split()
+TERMINAL = ("completed", "failed", "cancelled", "unknown")
+
+
+def command_digest(command):
+    return hashlib.sha256(command.encode()).hexdigest()
+
+
+def records_path(session):
+    """One receipt-intent file per session next to recovery-v1 (quick-v1 layout)."""
+    if not isinstance(session, str) or not re.fullmatch(r"web_[A-Za-z0-9_-]{1,128}", session):
+        return None
+    from . import setup_sd
+    digest = hashlib.sha256(("executions-v1:" + session).encode()).hexdigest()
+    return setup_sd.STATE_DIR / "executions-v1" / (digest + ".json")
+
+
+def _project(record):
+    """Model-visible projection: keep EXEC_FIELDS only, drop internal fields."""
+    return {key: record[key] for key in EXEC_FIELDS if key in record}
+
+
+def load_records(session):
+    """Read the session's receipts; sanitize legacy records in place."""
+    path = records_path(session)
+    if not path:
+        return []
+    from . import recovery
+    try:
+        data = recovery.read(path)
+    except (ValueError, OSError):
+        return []
+    if not isinstance(data, list):
+        return []
+    dirty = False
+    records = []
+    for item in data:
+        if not isinstance(item, dict):
+            dirty = True
+            continue
+        record = _project(item)
+        if record != item:
+            dirty = True
+        records.append(record)
+    if dirty:
+        try:
+            recovery.write(path, records)
+        except (ValueError, OSError):
+            pass
+    return records
+
+
+def save_record(b, record):
+    """Persist one receipt intent atomically; dedupe by executionId."""
+    path = records_path(b.session)
+    if not path:
+        return record
+    from . import recovery
+    records = load_records(b.session)
+    for i, item in enumerate(records):
+        if item.get("executionId") == record["executionId"]:
+            records[i] = record
+            break
+    else:
+        records.append(record)
+    try:
+        recovery.write(path, records)
+    except (ValueError, OSError):
+        pass
+    return record
+
+
+def submit(b, execution_id, command, background=True, execution_timeout_ms=None):
+    """POST /shell-executions: accepted (202) or duplicate receipt (200).
+
+    The receipt is persisted as intent so a restart can reconcile by query
+    only. This is the client-side separation of submission and observation.
+    """
+    epoch = dict(id=uuid.uuid4().hex, sessionId=b.session, createdAt=datetime.now(timezone.utc).isoformat(),
+                 reason="Desktop session background tool permission", executeGrantScope="session",
+                 environmentRevisionId="default", mounts=[dict(mode="read-write", source="workspace")], secretRefs=[], networkPolicy="none")
+    payload = dict(executionId=execution_id, agentId="desktop", code=command,
+                   kernelMode="ephemeral", permissionEpoch=epoch, runnerWorkspaceKey=b.session,
+                   workspaceRoot="", background=background, maxOutputBytes=32000)
+    if execution_timeout_ms is not None:
+        payload["executionTimeoutMs"] = execution_timeout_ms
+    data, code = request(b, "/shell-executions", payload)
+    record = dict(executionId=execution_id, commandPreview=command[:200], commandDigest=command_digest(command),
+                  workspaceKey=b.session, session=b.session, agentId="desktop", background=background,
+                  queuedAt=data.get("queuedAt"), acceptedAt=datetime.now(timezone.utc).isoformat(),
+                  submissionDigest=data.get("requestDigest"), phase="pending", state=data.get("state", "queued"))
+    return save_record(b, record)
+
+
 @dataclass
 class Block:
     runner: str

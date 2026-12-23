@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from package.plugins.research import sd_runner as runner, extension
+from package.plugins.research import sd_runner as runner, extension, recovery, setup_sd
 
 
 def _record(**over):
@@ -43,6 +43,11 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
         patcher = patch.object(runner, "ROOT", Path(root.name))
         patcher.start()
         self.addCleanup(patcher.stop)
+        state_root = tempfile.TemporaryDirectory()
+        self.addCleanup(state_root.cleanup)
+        state_patcher = patch.object(setup_sd, "STATE_DIR", Path(state_root.name))
+        state_patcher.start()
+        self.addCleanup(state_patcher.stop)
         self.exec_root = Path(tempfile.TemporaryDirectory().name)
         self.host = extension.Research()
         self.host.render_targets = AsyncMock()
@@ -75,6 +80,34 @@ class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
             Conn.return_value.getresponse.return_value = NS(status=409, read=lambda n=65536: b"{}")
             with self.assertRaises(ValueError):
                 runner.request(self.b, "/shell-executions", dict(a=1))
+
+    # ---------- 提交 2：submit 受理 + 意图落盘 + project 投影（B7/G8/G7） ----------
+    def test_submit_persists_intent_and_projects_fields(self):
+        """B7/G8/G7：submit 受理落盘、投影剥离内部字段、旧格式消毒重写。"""
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(status=202, read=lambda n=65536: json.dumps(
+                dict(executionId="e2", state="queued", queuedAt="2026-12-23T01:00:00Z",
+                     receipt=dict(submittedAt="x"))).encode())
+            record = runner.submit(self.b, "e2", "ls -la", background=True)
+            self.assertEqual(record["executionId"], "e2")
+            self.assertEqual(record["state"], "queued")
+            self.assertEqual(record["phase"], "pending")
+        saved = runner.load_records(self.b.session)
+        rec = next(r for r in saved if r["executionId"] == "e2")
+        # 投影：落盘记录不含 receipt 等内部字段
+        self.assertNotIn("receipt", rec)
+        self.assertEqual(rec["commandDigest"], runner.command_digest("ls -la"))
+        self.assertEqual(rec["commandPreview"], "ls -la")
+        self.assertEqual(rec["session"], self.b.session)
+        self.assertEqual(rec["agentId"], "desktop")
+        # 旧格式消毒：带内部字段的记录，读取后消毒一次并重写
+        stale = runner.records_path(self.b.session)
+        recovery.write(stale, [dict(rec, internalToken="secret")])
+        records = runner.load_records(self.b.session)
+        self.assertEqual(len(records), 1)
+        self.assertNotIn("internalToken", records[0])
+        again = recovery.read(stale)
+        self.assertNotIn("internalToken", again[0])
 
 
 if __name__ == "__main__":
