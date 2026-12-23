@@ -36,6 +36,7 @@ with zipfile.ZipFile(out, "w") as z:
             not in {
                 ".json",
                 ".py",
+                ".whl",
                 ".png",
                 ".js",
                 ".css",

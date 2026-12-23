@@ -411,3 +411,17 @@ class SocksPreset(unittest.TestCase):
             for key in ("runtime", "dataset")
         )
         self.assertIn("sha256:" + digest, hashes)
+
+    def test_socks_vendored_wheel_is_pinned_and_package_safe(self):
+        import hashlib
+        import zipfile
+        wheel = base / "package/plugins/research/wheels" / self.WHEEL
+        self.assertTrue(wheel.is_file())
+        self.assertEqual(hashlib.sha256(wheel.read_bytes()).hexdigest(), self.DIGEST)
+        with zipfile.ZipFile(wheel) as z:
+            names = z.namelist()
+        self.assertIn("socks.py", names)
+        for name in names:
+            self.assertFalse(".data/" in name or name.endswith(".pth"), name)
+        build = (base / "build.py").read_text(encoding="utf-8")
+        self.assertIn('".whl"', build)
