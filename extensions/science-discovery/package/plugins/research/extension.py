@@ -4474,9 +4474,10 @@ class Research:
                 text(time.strftime("%H:%M:%S · ") + msg, type="success" if ok else "danger", size="small"),
             )
         else:
-            result = await recovery.put(ops, ref, {"disabled": key == "graph_disable"},
-                                        expected_version=pref.version)
-            if not getattr(result, "is_set", True):
+            try:
+                await recovery.mutate(
+                    ops, ref, lambda snap: {"disabled": key == "graph_disable"})
+            except RuntimeError:
                 raise RuntimeError("图谱设置已变化，请刷新后重试。")
             self.graph_checks.pop(sid, None)
         await self.render_targets(ops, [(PANEL, "notebook")])
@@ -4808,6 +4809,23 @@ class Research:
             except Exception:
                 logging.getLogger(__name__).debug("Research frame unavailable: %s", slot)
 
+    async def commit_state(self, ops, snapshot, state):
+        """Commit state derived from ``snapshot`` through the write coordinator.
+
+        A newer state read inside mutate is rejected as a conflict instead of
+        being overwritten by a stale click or turn.  The coordinator retries a
+        recomputable change; here the change is fixed to this snapshot, so a
+        conflict surfaces for a retryable notice.
+        """
+        base = recovery.revision(snapshot.version, getattr(snapshot, "value", None))
+
+        def replace(snap):
+            if recovery.revision(snap.version, getattr(snap, "value", None)) != base:
+                raise RuntimeError("研究进度已变化，请刷新后重试。")
+            return state
+
+        return await recovery.mutate(ops, STATE, replace)
+
     async def validate_dataset(self, ops, state, snapshot):
         """Own one probe across dependency setup and the verified MCP call.
 
@@ -4822,14 +4840,21 @@ class Research:
         for key in ("error", "adjust", "probe"):
             d.pop(key, None)
         try:
-            await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+            saved = await recovery.mutate(
+                ops, STATE,
+                lambda snap: state if snap.version == snapshot.version else None,
+                attempts=1,
+            )
         except RuntimeError:
+            return "实验状态已变化，请查看当前进度。"
+        if saved is None:
             return "实验状态已变化，请查看当前进度。"
         await self.repaint(ops, d)
 
         async def change(**values):
-            for _ in range(3):
-                snap = await recovery.get(ops, STATE)
+            seen = {}
+
+            def apply(snap):
                 fresh = unpack(snap)
                 live = fresh.get("design") or {}
                 if (live.get("id") != d["id"] or live.get("probeEpoch") != epoch
@@ -4841,13 +4866,18 @@ class Research:
                     live.update(values)
                     if live["status"] != "checking":
                         live.pop("probeStage", None)
-                try:
-                    await recovery.put(ops, STATE, fresh, expected_version=snap.version)
-                except RuntimeError:
-                    continue
-                await self.repaint(ops, live)
-                return live if live["status"] != "cancelled" else None
-            raise RuntimeError("验证进度保存失败。")
+                seen["live"] = live
+                return fresh
+
+            try:
+                saved = await recovery.mutate(ops, STATE, apply)
+            except RuntimeError:
+                raise RuntimeError("验证进度保存失败。")
+            if saved is None:
+                return None
+            live = seen.get("live") or {}
+            await self.repaint(ops, live)
+            return live if live.get("status") != "cancelled" else None
 
         stopped = "本次验证已结束，未启动搜索。"
         try:
@@ -4889,8 +4919,7 @@ class Research:
 
         async def work():
             async def publish(n=None, job=None, error=None, *, interruption=False):
-                for _ in range(3):
-                    snap = await recovery.get(ops, STATE)
+                def record(snap):
                     state = unpack(snap)
                     live = state.get("design", {})
                     if (
@@ -4898,8 +4927,7 @@ class Research:
                         or live.get("status") != "running"
                         or cancel.is_set()
                     ):
-                        cancel.set()
-                        return
+                        return None
                     if error:
                         live.pop("pendingModel", None)
                         live.update(status="failed", error=error, interruption=interruption)
@@ -4907,16 +4935,20 @@ class Research:
                         experiment.save(state, live, job)
                     elif n:
                         experiment.record_progress(live, n)
-                    try:
-                        await recovery.put(ops, STATE, state, expected_version=snap.version)
-                    except Exception as problem:
-                        logging.getLogger(__name__).warning(
-                            "Evolve checkpoint rejected %s", type(problem).__name__
-                        )
-                        continue
-                    await self.repaint(ops, live)
+                    return state
+
+                try:
+                    saved = await recovery.mutate(ops, STATE, record)
+                except RuntimeError as problem:
+                    logging.getLogger(__name__).warning(
+                        "Evolve checkpoint rejected %s", type(problem).__name__
+                    )
+                    raise RuntimeError("Concurrent state update")
+                if saved is None:
+                    cancel.set()
                     return
-                raise RuntimeError("Concurrent state update")
+                live = unpack(saved).get("design", {})
+                await self.repaint(ops, live)
 
             try:
                 async with asyncio.timeout(experiment.programs.budget(d)["timeoutSeconds"]):
@@ -4978,19 +5010,25 @@ class Research:
 
         async def persist():
             nonlocal published_token
-            snap = await recovery.get(ops, STATE)
-            if snap.version != stamp[0]:
-                if stop.is_set():
-                    return
-                raise ValueError("state changed")
-            token = s.get("idea_live", {}).get("token")
-            self.apply_study_graph(sid, token or published_token, s)
-            if token:
-                self.study_controls[sid] = token
-            else:
-                self.study_controls.pop(sid, None)
-            await recovery.put(ops, STATE, s, expected_version=snap.version)
+
+            def record(snap):
+                if snap.version != stamp[0]:
+                    if stop.is_set():
+                        return None
+                    raise ValueError("state changed")
+                token = s.get("idea_live", {}).get("token")
+                self.apply_study_graph(sid, token or published_token, s)
+                if token:
+                    self.study_controls[sid] = token
+                else:
+                    self.study_controls.pop(sid, None)
+                return s
+
+            saved = await recovery.mutate(ops, STATE, record)
+            if saved is None:
+                return
             stamp[0] = (await recovery.get(ops, STATE)).version
+            token = s.get("idea_live", {}).get("token")
             # WorkSwarm validates clicks against the current slot revision.
             # Only the notebook changes between the start and end of a run.
             if token and token == published_token:
@@ -5208,8 +5246,9 @@ class Research:
             self.study_controls.pop(sid, None)
             if sid in self.stops:
                 self.stops[sid].set()
-            for _ in range(3):
-                snap = await recovery.get(ops, STATE)
+            seen = {}
+
+            def switch(snap):
                 st = unpack(snap)
                 d = st.get("design", {})
                 if d.get("status") in ("running", "checking"):
@@ -5230,15 +5269,19 @@ class Research:
                     "chat_target",
                 ):
                     st.pop(k, None)
-                try:
-                    await recovery.put(ops, STATE, st, expected_version=snap.version)
-                except Exception:
-                    continue
-                await self.chat_refresh(ops, st)
-                if d.get("request"):
-                    await self.repaint(ops, d)
-                return receipt
-            raise RuntimeError("退出未保存，请重试。")
+                seen["design"] = d
+                return st
+
+            try:
+                saved = await recovery.mutate(ops, STATE, switch)
+            except RuntimeError:
+                raise RuntimeError("退出未保存，请重试。")
+            st = unpack(saved) if saved is not None else {}
+            d = seen.get("design") or {}
+            await self.chat_refresh(ops, st)
+            if d.get("request"):
+                await self.repaint(ops, d)
+            return receipt
         if running and (
             running.get("exited") or time.monotonic() - running["since"] >= 1800
         ):
@@ -5327,7 +5370,7 @@ class Research:
                 else:
                     state.pop("preview_link")
                     target = RenderTarget(sid[1], BAR, PKG, "mode")
-                await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                await self.commit_state(ops, snapshot, state)
                 await ops.ui.render(UiRenderInput(target))
                 return receipt
             if key in ("quick_enable", "quick_disable"):
@@ -5335,7 +5378,7 @@ class Research:
                 if (target.slot_id == PANEL and target.instance_key == "notebook"
                         and sid and target.session_id == sid[1] and state.get("page") == "versions"):
                     state["automaticReviewEnabled"] = key == "quick_enable"
-                    await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                    await self.commit_state(ops, snapshot, state)
                     await self.render_targets(ops, [(PANEL, "notebook")])
                 return receipt
             if key.startswith("audit_cancel_"):
@@ -5375,7 +5418,7 @@ class Research:
                 if selected is None:
                     return receipt
                 state["reader"] = selected["id"]
-                await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                await self.commit_state(ops, snapshot, state)
                 await ops.ui.render(UiRenderInput(RenderTarget(sid[1], PANEL, PKG, "reader")))
                 return receipt
             if key.startswith("publish_"):
@@ -5467,7 +5510,7 @@ class Research:
                 current = await output_files.listed_entries(ops, entries)
                 path = current.get(key[4:])
                 state["reader"] = {"output": path} if path else {"unavailable": True}
-                await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                await self.commit_state(ops, snapshot, state)
                 await ops.ui.render(
                     UiRenderInput(RenderTarget(sid[1], PANEL, PKG, "reader"))
                 )
@@ -5495,7 +5538,7 @@ class Research:
                     if v["artifact"] != "pdb":
                         return receipt
                     state["reader"] = v["id"]
-                    await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                    await self.commit_state(ops, snapshot, state)
                     await ops.ui.render(
                         UiRenderInput(RenderTarget(sid[1], PANEL, PKG, "reader"))
                     )
@@ -5529,12 +5572,11 @@ class Research:
                             error="未收到执行结果。请确认 sdresearch 已连接，升级插件后请重启 WorkSwarm。"
                         )
                         file = None
-                    for attempt in range(3):
-                        snap = await recovery.get(ops, STATE)
+                    def store(snap):
                         new = unpack(snap)
                         current = find(new)
                         if not current or current["sha"] != v["sha"]:
-                            return receipt
+                            return None
                         current["calculation"] = result
                         if file:
                             active = new["active"]
@@ -5553,13 +5595,11 @@ class Research:
                                 ],
                             )
                             new["active"] = active
-                        try:
-                            await recovery.put(ops, STATE, new, expected_version=snap.version
-                            )
-                            break
-                        except Exception:
-                            if attempt == 2:
-                                raise
+                        return new
+
+                    saved = await recovery.mutate(ops, STATE, store)
+                    if saved is None:
+                        return receipt
                     await self.repaint(ops, dict(request=req.instance_key))
                 finally:
                     self.calculations.discard(token)
@@ -5578,7 +5618,7 @@ class Research:
                     state.pop("drop_token", None)
                     state["carry_note"] = await continuity.perform(ops, state, command)
                 state.pop("shelf", None)
-                await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                await self.commit_state(ops, snapshot, state)
                 await self.chat_refresh(ops, state)
                 return receipt
             if key.startswith(("it_terms_", "it_cancel_")):
@@ -5595,7 +5635,7 @@ class Research:
                         return receipt
                     prompt["error"] = ("请等当前回复结束后再提交。" if running else
                                        "请填写 1–250 个字符的公开检索词，勿包含密钥和本机路径。")
-                await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                await self.commit_state(ops, snapshot, state)
                 await self.chat_refresh(ops, state)
                 return receipt
             if key.startswith("it_more_"):
@@ -5607,13 +5647,13 @@ class Research:
                     return receipt
                 if choice in ("lookup", "lookupall"):
                     if sid not in self.jobs and offer_lookup(state, choice == "lookupall"):
-                        await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                        await self.commit_state(ops, snapshot, state)
                         await self.chat_refresh(ops, state)
                     return receipt
                 key = "it_edit" if choice == "edit" else "it_" + choice + "_" + key[8:]
             if key.startswith(("it_finish_", "it_keep_", "it_end_")):
                 if sid not in self.jobs and end_action(state, key):
-                    await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                    await self.commit_state(ops, snapshot, state)
                 await self.chat_refresh(ops, state)
                 return receipt
             if key.startswith("it_stop_"):
@@ -5626,7 +5666,7 @@ class Research:
                     return receipt
                 if lookup_active(state) or not ideas.plan(state) or key.split("_", 2)[-1] != study_token(state):
                     state["chat_note"] = "研究状态已更新，请按当前课题重新启动。"
-                    await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                    await self.commit_state(ops, snapshot, state)
                     await self.chat_refresh(ops, state)
                     return receipt
                 if running:
@@ -5668,7 +5708,7 @@ class Research:
                 except experiment.programs.ExperimentError as exc:
                     old["fork_error"] = str(exc)
                     d = old
-                await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                await self.commit_state(ops, snapshot, state)
                 await self.repaint(ops, d)
                 return receipt
             if key.startswith(("ed_yes_", "ed_stop_", "ed_edit_", "ed_retry_", "ed_budget_", "ed_adjust_", "ed_fold_")):
@@ -5731,7 +5771,7 @@ class Research:
                         state.update(page="evolve")
                         state.pop("picker", None)
                 d.pop("launch", None)
-                await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                await self.commit_state(ops, snapshot, state)
                 # Once the cancellation is durable, signal the model task before
                 # any potentially slow panel refresh.
                 if d["status"] == "cancelled":
@@ -5743,7 +5783,7 @@ class Research:
             if key.startswith("cancel_review_"):
                 if not cancel_review(state, key) or sid in self.jobs:
                     return receipt
-                await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                await self.commit_state(ops, snapshot, state)
                 await self.chat_refresh(ops, state)
                 return receipt
             if key in ("memory", "memory_version"):
@@ -5811,7 +5851,7 @@ class Research:
                 ):
                     state["notice"] = "请等会话空闲后重新确认。"
                     state["notice_page"] = state.get("page")
-                    await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                    await self.commit_state(ops, snapshot, state)
                     return receipt
                 self.jobs.add(sid)
                 try:
@@ -5831,7 +5871,7 @@ class Research:
                     state["notice_kind"] = kind
                     state["notice"] = notice
                     state["notice_page"] = state.get("page")
-                    await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                    await self.commit_state(ops, snapshot, state)
                     await self.chat_refresh(ops, state)
                 finally:
                     self.jobs.discard(sid)
@@ -5897,7 +5937,7 @@ class Research:
                     state.pop("chat_note", None)
                 if key == "prepare_review" and state.get("notice"):
                     state["chat_note"] = state["notice"]
-                await recovery.put(ops, STATE, state, expected_version=snapshot.version)
+                await self.commit_state(ops, snapshot, state)
                 await self.chat_refresh(ops, state)
                 if state.get("design", {}).get("request") and key.startswith(
                     ("pick_", "ed_")
@@ -6050,7 +6090,7 @@ class Research:
                         and not agent_tools.declined(q)):
                     tree_config = ideas.config(st)
                 st.pop("tree_submission")
-                await recovery.put(ops, STATE, st, expected_version=snap.version)
+                await self.commit_state(ops, snap, st)
                 snap = await recovery.get(ops, STATE)
                 if unpack(snap) != st:
                     tree_config = None
@@ -6106,7 +6146,7 @@ class Research:
                     facts="{}", control=composer.Notice("已在本地显示科研操作说明。"),
                 )
                 if st != unpack(snap):
-                    await recovery.put(ops, STATE, st, expected_version=snap.version)
+                    await self.commit_state(ops, snap, st)
                     await self.chat_refresh(ops, st)
                 return output
             current = st.get("design") or {}
@@ -6171,7 +6211,7 @@ class Research:
                 else:
                     reply = await report_files.pin_upload(ops, st, upload[1].strip())
                     if st != unpack(snap):
-                        await recovery.put(ops, STATE, st, expected_version=snap.version)
+                        await self.commit_state(ops, snap, st)
                         await self.chat_refresh(ops, st)
                 self.inflight[sid] = dict(
                     passive=True, mode=st["mode"], state=st, local_reply=reply,
@@ -6193,7 +6233,7 @@ class Research:
                         and not output_files.command_reference(path)):
                     st["preview_link"] = dict(path=path, key=uuid.uuid4().hex[:20])
                     reply = "点击输入框下方的「用 SD 预览」打开文件。"
-                await recovery.put(ops, STATE, st, expected_version=snap.version)
+                await self.commit_state(ops, snap, st)
                 await ops.ui.render(UiRenderInput(RenderTarget(sid[1], BAR, PKG, "mode")))
                 self.inflight[sid] = dict(
                     passive=True, mode=st["mode"], state=st,
@@ -6277,7 +6317,7 @@ class Research:
                         "已在本地处理研究进度。不要再调用工具。"
                     ),
                 )
-                await recovery.put(ops, STATE, st, expected_version=snap.version)
+                await self.commit_state(ops, snap, st)
                 await self.chat_refresh(ops, st)
                 return output
             from . import report_refs
@@ -6454,7 +6494,7 @@ class Research:
             if control or st.pop("picker", None) or (q and st["mode"] != "off"):
                 st.pop("picker", None)
                 st.pop("pending", None)
-                await recovery.put(ops, STATE, st, expected_version=snap.version)
+                await self.commit_state(ops, snap, st)
             if st["mode"] != "off":
                 # A reviewed design has a single source of truth. Do not have a
                 # second chat completion invent different files or test cases.
@@ -6602,7 +6642,7 @@ class Research:
         d.pop("migrated", None)
         d.pop("summary", None)
         d["request"] = None
-        await recovery.put(ops, STATE, state, expected_version=snap.version)
+        await self.commit_state(ops, snap, state)
         if previous_request:
             await self.repaint(ops, dict(request=previous_request))
         await self.repaint(ops, d)
@@ -6755,7 +6795,7 @@ class Research:
                     remembered = await output_files.remember(ops, st, display, paths)
                     audits = quick_review.admit(st, declared, data)
                     if remembered or saved or audits or (declared and display != req):
-                        await recovery.put(ops, STATE, st, expected_version=snap.version)
+                        await self.commit_state(ops, snap, st)
                         for version in audits:
                             quick_review.schedule(ops, STATE, st, version)
                     if remembered or saved or declared:
@@ -6856,7 +6896,7 @@ class Research:
                 for item in records:
                     item["query_sha"] = data.get("query_sha")
                 state["active"], state["mode"] = active, mode
-                await recovery.put(ops, STATE, state, expected_version=snap.version)
+                await self.commit_state(ops, snap, state)
                 await self.repaint(ops, dict(request=data["request_id"]))
                 return result
             if (
@@ -6881,7 +6921,7 @@ class Research:
                     draft = event.event_input.answer.strip()
                     if 0 < len(draft) <= 1800:
                         d["seed"] = draft
-                await recovery.put(ops, STATE, state, expected_version=snap.version)
+                await self.commit_state(ops, snap, state)
                 if previous_request and previous_request != d["request"]:
                     await self.repaint(ops, dict(request=previous_request))
                 await self.repaint(ops, d)
@@ -6947,7 +6987,7 @@ class Research:
                     or data.get("job_kind")
                     or str(data.get("control", "")).startswith("本地操作")
                 ):
-                    await recovery.put(ops, STATE, state, expected_version=snap.version)
+                    await self.commit_state(ops, snap, state)
                     await self.chat_refresh(ops, state)
                     if data.get("job_kind") in ("once", "all", "lookup"):
                         latest = unpack(await recovery.get(ops, STATE))
@@ -6962,61 +7002,64 @@ class Research:
             if isinstance(data.get("control"), composer.LocalEdit):
                 await self.repaint(ops, state.get("design") or {})
                 return result
-            current = state["active"], state["mode"]
-            if data:
-                state["active"], state["mode"] = data["ix"], data["mode"]
-            lookups = data.get("lookups", []) if data else []
-            branch = conversation.current(state)
-            branch.pop("paper_request", None)
-            if lookups:
-                last = lookups[-1]
-                if state["mode"] == "literature":
-                    branch["paper_request"] = data.get("request_id")
-                if last.get("error") or not last["rows"]:
-                    branch["papers"] = last
-            lab.save(
-                state,
-                event.event_input.turn_id,
-                event.event_input.answer,
-                lookups=lookups,
-                model=None if data.get("direct_lookup") and data.get("local_reply") else model,
-                trace=data["trace"] if data else None,
-                collect=not (data and isinstance(data.get("control"), composer.Notice)),
-            )
-            state["active"], state["mode"] = current
-            if (
-                data
-                and state.get("versions")
-                and state["versions"][-1]["turn"] == data["turn"]
-            ):
-                if data["mode"] == "analysis" and state.get("file_context"):
-                    state["versions"][-1]["file_input"] = {
-                        k: v for k, v in state["file_context"].items() if k != "excerpt"
-                    }
-                state["versions"][-1].update(
-                    sources=data["sources"],
-                    mcp=data["mcp"],
-                    query_sha=data["query_sha"],
+            def finalize(snap):
+                fresh = unpack(snap)
+                current = fresh["active"], fresh["mode"]
+                fresh["active"], fresh["mode"] = data["ix"], data["mode"]
+                lookups = data.get("lookups", [])
+                branch = conversation.current(fresh)
+                branch.pop("paper_request", None)
+                if lookups:
+                    last = lookups[-1]
+                    if fresh["mode"] == "literature":
+                        branch["paper_request"] = data.get("request_id")
+                    if last.get("error") or not last["rows"]:
+                        branch["papers"] = last
+                lab.save(
+                    fresh,
+                    event.event_input.turn_id,
+                    event.event_input.answer,
+                    lookups=lookups,
+                    model=None if data.get("direct_lookup") and data.get("local_reply") else model,
+                    trace=data["trace"],
+                    collect=not isinstance(data.get("control"), composer.Notice),
                 )
-                if data.get("report_refs"):
-                    state["versions"][-1].update(data["report_refs"])
-                run = state["branches"][data["ix"]].get("run")
+                fresh["active"], fresh["mode"] = current
                 if (
-                    data["mode"] == "evolve"
-                    and run
-                    and run.get("objective")
-                    and not run["items"]
-                    and len(event.event_input.answer) <= 1800
+                    fresh.get("versions")
+                    and fresh["versions"][-1]["turn"] == data["turn"]
                 ):
-                    lab.candidates(
-                        run, [event.event_input.answer], state["versions"][-1]["id"]
+                    if data["mode"] == "analysis" and fresh.get("file_context"):
+                        fresh["versions"][-1]["file_input"] = {
+                            k: v for k, v in fresh["file_context"].items() if k != "excerpt"
+                        }
+                    fresh["versions"][-1].update(
+                        sources=data["sources"],
+                        mcp=data["mcp"],
+                        query_sha=data["query_sha"],
                     )
-                if data.get("request_id"):
-                    state.update(
-                        last_reply=data["request_id"],
-                        reply_version=state["versions"][-1]["id"],
-                    )
-            await recovery.put(ops, STATE, state, expected_version=snap.version)
+                    if data.get("report_refs"):
+                        fresh["versions"][-1].update(data["report_refs"])
+                    run = fresh["branches"][data["ix"]].get("run")
+                    if (
+                        data["mode"] == "evolve"
+                        and run
+                        and run.get("objective")
+                        and not run["items"]
+                        and len(event.event_input.answer) <= 1800
+                    ):
+                        lab.candidates(
+                            run, [event.event_input.answer], fresh["versions"][-1]["id"]
+                        )
+                    if data.get("request_id"):
+                        fresh.update(
+                            last_reply=data["request_id"],
+                            reply_version=fresh["versions"][-1]["id"],
+                        )
+                return fresh
+
+            saved = await recovery.mutate(ops, STATE, finalize)
+            state = unpack(saved) if saved is not None else state
             if (
                 data
                 and data.get("request_id")

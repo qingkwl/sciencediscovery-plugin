@@ -12,6 +12,7 @@ from . import setup_sd
 
 log = logging.getLogger(__name__)
 _locks = WeakKeyDictionary()
+_mutations = WeakKeyDictionary()
 _WORKER = os.urandom(16).hex()
 # Never restore UI actions, file grants, approvals, pending model calls or tool responses.
 FIELDS = ("mode depth budget width template direction maxTokens branches active seq versions "
@@ -271,3 +272,55 @@ async def put(ops, ref, value, *, expected_version):
         except Exception as exc:
             log.warning("SD host saved but recovery copy failed (%s)", type(exc).__name__)
     return result
+
+
+def _mutation_lock(ops, ref):
+    ctx = getattr(ops, "session_context", None)
+    meta = getattr(ctx, "metadata", {}) if ctx else {}
+    key = (
+        getattr(ref, "package", None),
+        getattr(ref, "scope", None),
+        getattr(ref, "key", None),
+        getattr(ctx, "session_id", None) if ctx else None,
+        meta.get("user_id") if isinstance(meta, dict) else None,
+    )
+    loop = asyncio.get_running_loop()
+    locks = _mutations.setdefault(loop, {})
+    return locks.setdefault(key, asyncio.Lock())
+
+
+async def mutate(ops, ref, change, *, attempts=3):
+    """Serialize a read-modify-write of one state document with version retry.
+
+    Ported from the original StateCoordinator's optimistic update loop:
+    ``change(snapshot)`` receives the current host snapshot (a fresh read on
+    every attempt) and returns the replacement value, or None to abort without
+    writing.  The write always carries that snapshot's host version as
+    expected_version; a version conflict retries from a new read.  Returns the
+    committed snapshot (with schemaVersion stamped by put), or None when the
+    change aborted.  After ``attempts`` conflicts a RuntimeError is raised so
+    event entry points can render a retryable notice.
+    """
+    if type(attempts) is not int or attempts < 1:
+        raise ValueError("attempts must be a positive integer")
+    async with _mutation_lock(ops, ref):
+        for attempt in range(attempts):
+            snap = await get(ops, ref)
+            proposal = change(snap)
+            if proposal is None:
+                return None
+            try:
+                result = await put(ops, ref, proposal, expected_version=snap.version)
+            except RuntimeError:
+                if attempt + 1 < attempts:
+                    continue
+                raise
+            if getattr(result, "is_set", True) is False:
+                if attempt + 1 < attempts:
+                    continue
+                raise RuntimeError("研究进度已变化，请刷新后重试。")
+            version = getattr(result, "version", None)
+            if type(version) is not int:
+                version = snap.version + 1
+            return StateSnapshot(True, _json_clone(proposal), version)
+    raise RuntimeError("研究进度已变化，请刷新后重试。")
