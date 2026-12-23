@@ -5965,6 +5965,9 @@ class Research:
                 return output
             if q or skills:
                 await agent_tools.register(ops)
+                # Register the sd-<role> subagent types once per session so
+                # task dispatch can target them. Idempotent; deny-safe.
+                await agent_tools.register_role_subagents(ops)
             # Keep text grading in the live agent turn. A prohibition against
             # custom_script is not a request to synthesize a Python evaluator.
             grading = experiment.judge_retry(st, q) or experiment.judge_request(q, skills)

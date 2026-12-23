@@ -8,6 +8,7 @@ import time
 from . import assist, conversation, experiment, ideas, programs, setup_sd
 from openjiuwen.core.events.builtins.event_types.tool_register import ToolRegisterSpec
 from openjiuwen.core.foundation.tool import ToolCard
+from openjiuwen.core.single_agent.schema.agent_card import AgentCard
 
 BOUND = ContextVar("science.discovery.research.tool_dispatch.v1", default=None)
 INACTIVE = '{"error":"inactive_tool_context"}'
@@ -329,6 +330,90 @@ async def register_child(event, ops, next_handler):
     tool = LocalFunction(card=card, func=child_literature)
     child = replace(config, tools=[*config.tools, tool])
     return await next_handler(replace(event, event_input=replace(data, subagent_config=child)))
+
+
+# --- Group 2: register the sd-<role> subagent types for task dispatch ---
+
+# Roles whose expert templates stay inactive on install (setup_sd.py keeps
+# sd-assessment-screener / sd-creative-material-design / sd-insight-aggregator
+# out of the host catalog), so they are never registered for dispatch either.
+ROLE_TYPES = (
+    "sd-literature-searcher",
+    "sd-evidence-extractor",
+    "sd-code-engineer",
+    "sd-result-evaluator",
+    "sd-report-writer",
+)
+
+EXPERTS_DIR = setup_sd.PACKAGE / "resources" / "experts"
+
+_registered_roles: set = set()
+
+
+def _role_persona(name):
+    """Return (description, persona_body) for one sd-<role> expert, or None."""
+    path = EXPERTS_DIR / name / "persona" / f"{name}.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        logging.getLogger(__name__).debug("SD persona missing: %s", name)
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 2:
+        return None
+    # Line 1: "SD · 文献检索 · sd-literature-searcher"; line 2 is the role summary.
+    return lines[1], text
+
+
+async def register_role_subagents(ops):
+    """Register the five sd-<role> subagent types through ops.agent.register.
+
+    Idempotent per process: roles already accepted are skipped, so repeated
+    session lifecycles do not re-register. A deny (or a missing persona) is
+    logged and skipped so one unavailable role never blocks the rest; denied
+    roles are retried on the next call because only accepted names are marked.
+    """
+    register_fn = getattr(getattr(ops, "agent", None), "register", None)
+    if not callable(register_fn):
+        return
+    for name in ROLE_TYPES:
+        if name in _registered_roles:
+            continue
+        material = _role_persona(name)
+        if material is None:
+            continue
+        summary, persona = material
+        from openjiuwen.harness.schema.config import SubAgentConfig
+
+        config = SubAgentConfig(
+            agent_card=AgentCard(
+                id=name,
+                name=name,
+                description=summary,
+            ),
+            system_prompt=(
+                f"{persona.strip()}\n\n"
+                "你是被主会话通过 subagent_spawn 派发的角色子代理。"
+                "按任务说明完成本角色职责，不扩展范围；把结论与可核验来源"
+                "（文件相对路径或文献标识）一并返回。缺少输入或工具时如实说明。"
+            ),
+            # No tools list: inherit the host default surface for this child.
+            display_name=summary,
+            role=name.removeprefix("sd-"),
+        )
+        try:
+            await register_fn(config)
+        except Exception as exc:
+            logging.getLogger(__name__).info(
+                "SD role registration %s: %s", name, type(exc).__name__
+            )
+            continue
+        _registered_roles.add(name)
+
+
+def forget_registered_roles():
+    """Reset the in-process idempotency marker (tests and forced re-register)."""
+    _registered_roles.clear()
 
 
 async def register(ops, *, runner_only=False):
