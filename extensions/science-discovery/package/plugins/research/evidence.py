@@ -101,21 +101,23 @@ def _padded_size(size):
 
 def _check_limits(files, manifest_bytes, max_bytes):
     """Refuse before any tar header is written (index.ts:478-503).
-    Returns nothing; raises ValueError with a user-facing message."""
+    Raises ResearchPackageLimitError (a ValueError) with a user-facing message."""
     entries = len(files) + 1  # manifest.json is written next to files
     if entries > RESEARCH_PACKAGE_MAX_ENTRIES:
-        raise ValueError(research_package_entries_too_large_message())
+        raise ResearchPackageLimitError(research_package_entries_too_large_message())
     records_bytes = len(files["records.json"])
     if records_bytes > RESEARCH_PACKAGE_MAX_METADATA_BYTES:
-        raise ValueError(research_package_metadata_too_large_message(records_bytes))
+        raise ResearchPackageLimitError(
+            research_package_metadata_too_large_message(records_bytes)
+        )
     for data in files.values():
         if len(data) > RESEARCH_PACKAGE_MAX_FILE_BYTES:
-            raise ValueError(research_package_file_too_large_message())
+            raise ResearchPackageLimitError(research_package_file_too_large_message())
     total = TAR_BLOCK * 2 + sum(
         _padded_size(size) for size in [len(manifest_bytes), *(len(d) for d in files.values())]
     )
     if total > max_bytes:
-        raise ValueError(research_package_too_large_message(max_bytes))
+        raise ResearchPackageLimitError(research_package_too_large_message(max_bytes))
 
 
 # Restrict exported extensions to passive formats the Desktop and plugin
@@ -129,18 +131,13 @@ FORMATS = {
     "mol": ("structure", "chemical/x-mdl-molfile"), "xyz": ("structure", "chemical/x-xyz"),
 }
 
-# Export limits mirror upstream packages/research-package (I2): a package
-# carries at most 100k entries, records.json is at most 64 MiB of metadata,
-# and the archive itself lives between 64 MiB and 8 GiB - 1 (a tar member
-# cannot exceed 8 GiB - 1 either, so the same ceiling bounds every member).
-RESEARCH_PACKAGE_MAX_ENTRIES = 100_000
-RESEARCH_PACKAGE_MAX_METADATA_BYTES = 64 * 1024 * 1024
-RESEARCH_PACKAGE_MIN_MAX_BYTES = 64 * 1024 * 1024
-RESEARCH_PACKAGE_MAX_MAX_BYTES = 8 * 1024 * 1024 * 1024 - 1
-TAR_MAX_ENTRY_BYTES = 8 * 1024 * 1024 * 1024 - 1
+# The I2 refusal exception is part of the public contract of this module
+# (reader parity): it is raised for every export limit breach and inherits
+# ValueError so callers that only know the generic contract still catch it.
+TAR_MAX_ENTRY_BYTES = 8 * 1024 * MIB - 1
 
 
-class ResearchPackageLimitError(Exception):
+class ResearchPackageLimitError(ValueError):
     """A package crossed a hard export limit; refuse instead of truncating."""
 
 
@@ -610,18 +607,9 @@ def archive(state, token, *, reproduce=None):
     )
     files["records.json"] = encode(dict(sessions=[session], artifacts=artifacts))
     # I2: refuse rather than truncate — an importer that silently drops rows
-    # would hand the reader a package whose manifest no longer matches.
-    if len(files) + 1 > RESEARCH_PACKAGE_MAX_ENTRIES:
-        raise ResearchPackageLimitError(
-            f"研究包条目超过上限（{RESEARCH_PACKAGE_MAX_ENTRIES}）。"
-        )
-    if len(files["records.json"]) > RESEARCH_PACKAGE_MAX_METADATA_BYTES:
-        raise ResearchPackageLimitError(
-            f"研究包记录超过元数据上限（{RESEARCH_PACKAGE_MAX_METADATA_BYTES // (1024 * 1024)} MiB）。"
-        )
-    for data in files.values():
-        if len(data) > TAR_MAX_ENTRY_BYTES:
-            raise ResearchPackageLimitError("研究包单文件超过 tar 成员上限。")
+    # would hand the reader a package whose manifest no longer matches. The
+    # single guard lives in _check_limits(), which runs before the first tar
+    # header is written.
     omissions = [
         "不含会话原文、外部项目文件、运行环境和完整执行轨迹。截断的版本只包含保存的片段。"
     ]

@@ -123,7 +123,10 @@ class LabTests(unittest.TestCase):
             self.assertIsNone(structures.selected(d, path.name))
 
     def test_manifest(self):
-        with zipfile.ZipFile(base / "ScienceDiscovery-0.9.249.zip") as z:
+        version = json.loads(
+            (base / "package" / "manifest.json").read_text(encoding="utf-8")
+        )["package"]["version"]
+        with zipfile.ZipFile(base / f"ScienceDiscovery-{version}.zip") as z:
             self.assertIsNone(z.testzip())
             names = z.namelist()
             self.assertEqual(
