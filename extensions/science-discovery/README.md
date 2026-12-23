@@ -103,7 +103,7 @@ python3.12 -m pip download --only-binary=:all: --require-hashes -d wheelhouse -r
 python3.12 -I "$SD/runtime_env.py" install-dataset --wheelhouse "$PWD/wheelhouse"
 ```
 
-出现 `wheel` 时核对版本和平台，`certificate` 检查证书，`proxy` 检查代理，`permission` 检查用户目录写权限。安装和验证不会执行研究任务，也不会自动恢复上次确认。
+出现 `wheel` 时核对版本和平台，`certificate` 检查证书，`proxy` 检查代理，`socks` 检查 SOCKS 代理（安装前已用随包校验的 PySocks 预置；若仍失败请改用 HTTP 代理或离线包），`permission` 检查用户目录写权限。安装和验证不会执行研究任务，也不会自动恢复上次确认。
 
 **评估器试跑出错**　自定义脚本的基线和后续候选在临时目录都叫 candidate.py。只改评估器后，点「重新验证」读取改动，审阅代码后再次点「重新验证」试跑。修改了清单或其他文件时请重新提交清单。
 
