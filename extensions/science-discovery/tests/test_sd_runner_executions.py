@@ -1,0 +1,81 @@
+"""常驻后台任务客户端面测试（J 路 0.9.261）。
+
+对应 D1 方案提交序 1–8；用例名 ↔ D3 编号映射见类 docstring。
+"""
+import asyncio
+import json
+from pathlib import Path
+import sys
+import tempfile
+import time
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import AsyncMock, patch
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from package.plugins.research import sd_runner as runner, extension
+
+
+def _record(**over):
+    base = dict(id=uuid.uuid4().hex, state="queued", queuedAt="2026-12-23T00:00:00Z",
+                workspaceKey="ws", sessionId="s", agentId="desktop", receipt={})
+    base.update(over)
+    return base
+
+
+class ExecutionsTests(unittest.IsolatedAsyncioTestCase):
+    """D3 映射：test_request_accepts_202_and_200→A10；
+    test_submit_persists_intent_and_projects_fields→B7/G8/G7；
+    test_status_and_logs_owner_params_and_cursor→C4/C6/D6；
+    test_reconcile_settles_terminal_keeps_unknown_never_resubmits→G9/J5/J6/J7；
+    test_reconcile_does_not_revive_cancelled→J7；
+    test_run_shell_background_and_wait_ms→J1/J2；
+    test_execution_status_wait_budget_copy→J4；
+    test_execution_cancel_waits_terminal→D1/D2；
+    test_submit_timeout_passthrough→J10；
+    test_activity_card_renders_states→J8/J12（extension 侧，另行覆盖）。
+    """
+
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        patcher = patch.object(runner, "ROOT", Path(root.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.exec_root = Path(tempfile.TemporaryDirectory().name)
+        self.host = extension.Research()
+        self.host.render_targets = AsyncMock()
+        self.sid = ("", "web_" + uuid.uuid4().hex)
+        self.turn = {"user_query": "run pwd"}
+        self.host.inflight[self.sid] = self.turn
+        self.ops = NS(session_context=NS(session_id=self.sid[1], metadata={}),
+                      tool=NS(check=AsyncMock(return_value=NS(decision="allow")), call=AsyncMock()))
+        self.file = runner.path(self.sid[1])
+        self.b = runner.Binding(self.sid[1], 30001, uuid.uuid4().hex, "fail", uuid.uuid4().hex)
+        self.file.write_text(json.dumps(vars(self.b)))
+        self.file.chmod(0o600)
+
+    # ---------- 提交 1：request 放行 202/200（A10） ----------
+    def test_request_accepts_202_and_200(self):
+        """A10：受理（202）与重复提交（200）两种状态码都解析并透传 accepted。"""
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(status=202, read=lambda n=65536: json.dumps(
+                dict(executionId="e1", state="queued", accepted=True)).encode())
+            data, code = runner.request(self.b, "/shell-executions", dict(a=1))
+            self.assertEqual(code, 202)
+            self.assertTrue(data["accepted"])
+            Conn.return_value.getresponse.return_value = NS(status=200, read=lambda n=65536: json.dumps(
+                dict(executionId="e1", state="running")).encode())
+            data, code = runner.request(self.b, "/shell-executions", dict(a=1))
+            self.assertEqual(code, 200)
+            self.assertNotIn("accepted", data)
+        # 4xx/5xx 仍拒绝
+        with patch.object(runner.http.client, "HTTPConnection") as Conn:
+            Conn.return_value.getresponse.return_value = NS(status=409, read=lambda n=65536: b"{}")
+            with self.assertRaises(ValueError):
+                runner.request(self.b, "/shell-executions", dict(a=1))
+
+
+if __name__ == "__main__":
+    unittest.main()

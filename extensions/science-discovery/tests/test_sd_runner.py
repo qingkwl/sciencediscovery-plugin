@@ -99,7 +99,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.ops.tool.call.assert_not_awaited()
 
     def test_execution_scoped_and_receipt_bound(self):
-        with patch.object(runner, "request", return_value=dict(executionId="other", exitCode=0)) as post:
+        with patch.object(runner, "request", return_value=(dict(executionId="other", exitCode=0), 200)) as post:
             result = runner.dispatch(self.b, "pwd", "operation")
             self.assertEqual(result["error"], "RUNNER_RESULT_UNKNOWN")
             self.assertFalse(result["retry"])

@@ -70,12 +70,17 @@ def binding(sid):
 
 
 def request(b, route, payload=None):
-    """No proxies or redirects. Use upstream Runner request signing for execution."""
+    """No proxies or redirects. Use upstream Runner request signing for execution.
+
+    Managed execution endpoints answer 202 (accepted) or 200 (duplicate
+    submission returns the original receipt); both are success statuses and
+    the code is returned alongside the payload for the caller to distinguish.
+    """
     content = json.dumps(payload, separators=(",", ":")).encode() if payload is not None else None
     headers = {"Authorization": "Bearer " + b.token}
     if content is not None:
         headers["Content-Type"] = "application/json"
-    execute = route == "/execute-shell"
+    execute = route == "/execute-shell" or route == "/shell-executions"
     if execute:
         timestamp = str(int(time.time() * 1000))
         signed = timestamp + "\n" + hashlib.sha256(content).hexdigest()
@@ -85,22 +90,22 @@ def request(b, route, payload=None):
     try:
         conn.request("POST" if content is not None else "GET", route, content, headers)
         response = conn.getresponse()
-        if response.status != 200:
+        if response.status not in (200, 202):
             raise ValueError("Runner request failed")
         data = json.loads(response.read(262145))
         if not isinstance(data, dict):
             raise ValueError("invalid Runner response")
-        return data
+        return data, response.status
     finally:
         conn.close()
 
 
 def capability(b):
-    h = request(b, "/health")
+    h, _ = request(b, "/health")
     if (h.get("executionAuth") != "bearer+hmac-sha256" or not h.get("runnerVersion")
             or h.get("networkPolicy") != "none" or h.get("sandbox") != "bubblewrap"):
         raise ValueError("unsupported isolation or authentication")
-    result = request(b, "/execution-capability", {})
+    result, _ = request(b, "/execution-capability", {})
     if result.get("sandbox") != "bubblewrap" or type(result.get("ready")) is not bool:
         raise ValueError("unknown isolation state")
     return result
@@ -120,7 +125,7 @@ def dispatch(b, command, operation):
                    kernelMode="ephemeral", permissionEpoch=epoch, runnerWorkspaceKey=b.session,
                    workspaceRoot="", executionTimeoutMs=30000, maxOutputBytes=32000)
     try:
-        result = request(b, "/execute-shell", payload)
+        result, _ = request(b, "/execute-shell", payload)
         if (result.get("executionId") != operation or type(result.get("exitCode")) is not int
                 or result.get("sandbox") != "bubblewrap" or result.get("networkPolicy") != "none"
                 or result.get("kernelMode") != "ephemeral" or not isinstance(result.get("stdout"), str)
