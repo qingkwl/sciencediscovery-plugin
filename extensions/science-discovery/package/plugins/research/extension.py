@@ -4288,6 +4288,27 @@ class Research:
         registrar.register_event_handler("turn.complete", self.complete, {})
         registrar.register_event_handler("tool.check", self.check, {})
         registrar.register_event_handler("tool.call", self.call, {})
+        registrar.register_event_handler("session.end", self.closed, {})
+
+    async def closed(self, event, ops, next_handler):
+        context = ops.session_context
+        session_id = context.session_id if context is not None else ""
+        if session_id:
+            prefix = session_id + "|"
+            stale = [
+                (key, value)
+                for key, value in self.drawings.items()
+                if isinstance(key[1], str) and key[1].startswith(prefix)
+            ]
+            for key, value in stale:
+                self.drawings.pop(key, None)
+                try:
+                    await ops.ui.release_resources(value[2])
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "SD session cleanup could not release %s", key, exc_info=True
+                    )
+        return await next_handler(event)
 
     async def ready(self, event, ops, next_handler):
         req = event.event_input.target
