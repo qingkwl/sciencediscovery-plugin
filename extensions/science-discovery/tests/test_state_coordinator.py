@@ -119,3 +119,40 @@ class CaptureState(unittest.IsolatedAsyncioTestCase):
         ops = self.ops(StateSnapshot(False))
         captured = await recovery.capture(ops, ui.STATE)
         self.assertEqual(captured, {"revision": "0", "value": None})
+
+
+class Revision(unittest.IsolatedAsyncioTestCase):
+    def test_revision_is_version_and_canonical_sha256(self):
+        import hashlib
+        import json
+        value = {"b": 1, "a": "雪"}
+        canonical = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        expected = "3:" + hashlib.sha256(canonical.encode()).hexdigest()
+        self.assertEqual(recovery.revision(3, value), expected)
+        self.assertEqual(recovery.revision(3, {"a": "雪", "b": 1}), expected)
+        self.assertNotEqual(recovery.revision(4, value), expected)
+        self.assertNotEqual(recovery.revision(3, {"a": "雪", "b": 2}), expected)
+
+    async def test_graph_probe_verdict_uses_the_shared_revision(self):
+        from package.plugins.research import memory
+        ops = NS(session_context=NS(session_id="g", metadata={"user_id": "u"}))
+        plugin = ui.Research()
+        state = ui.unpack(NS(exists=False))
+        state["branches"][0]["notes"] = ["证据"]
+        state_snap = StateSnapshot(True, state, 4)
+        pref_ref = ui.graph_setting(ops)
+        pref_snap = StateSnapshot(False, None, 0)
+
+        async def get(ref):
+            return pref_snap if ref.key == pref_ref.key else state_snap
+
+        ops = NS(session_context=ops.session_context, state=NS(get=get))
+        plugin.render_targets = AsyncMock()
+        with patch.object(ui.runtime_client, "one", AsyncMock(return_value={
+                "nodes": [{"id": "n"}], "edges": []})):
+            await plugin.graph_control(ops, "graph_probe")
+        check = plugin.graph_checks[plugin.sid(ops)]
+        expected = recovery.revision(0, memory.snapshot(ui.unpack(state_snap)))
+        self.assertEqual(check[0], expected)
+        self.assertTrue(check[0].startswith("0:"))
+        self.assertIn("1 个节点", str(check[1]))

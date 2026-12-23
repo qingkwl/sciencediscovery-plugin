@@ -72,6 +72,14 @@ def _upgrade_from_v0(state):
 MIGRATIONS = {0: _upgrade_from_v0}
 
 
+def canonical_json(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def revision(version, value):
+    return f"{version}:{hashlib.sha256(canonical_json(value).encode()).hexdigest()}"
+
+
 def location(ops, ref):
     ctx = getattr(ops, "session_context", None)
     if os.environ.get("SD_DISABLE_RECOVERY") == "1":

@@ -4470,7 +4470,7 @@ class Research:
             if len(self.graph_checks) >= 64:
                 self.graph_checks.pop(next(iter(self.graph_checks)))
             self.graph_checks[sid] = (
-                pref.version, lab.digest(json.dumps(data, sort_keys=True)),
+                recovery.revision(pref.version, data),
                 text(time.strftime("%H:%M:%S · ") + msg, type="success" if ok else "danger", size="small"),
             )
         else:
@@ -4541,9 +4541,8 @@ class Research:
             pref = await recovery.get(ops, graph_setting(ops))
             state["_graph_off"] = pref.exists and pref.value.get("disabled")
             check = self.graph_checks.get(self.sid(ops))
-            if (check and check[0] == pref.version and
-                    check[1] == lab.digest(json.dumps(memory.snapshot(state), sort_keys=True))):
-                state["_graph_result"] = check[2]
+            if (check and check[0] == recovery.revision(pref.version, memory.snapshot(state))):
+                state["_graph_result"] = check[1]
         url = files = preview = fresh = results = None
         if req.target.instance_key == "reader":
             key = (ops.session_context.metadata.get("user_id", ""), req.target.key)
