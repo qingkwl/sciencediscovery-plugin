@@ -1,15 +1,91 @@
 ---
 name: science-research-team
 display_name: 科研任务统筹
-description: 协调检索、抽取、复核和撰写阶段。
+description: Coordinate retrieval, evidence, analysis, independent evaluation and reporting. Use only for explicitly requested research teams, systematic research workflows or iterative analysis with independent evaluation; not Q&A, literature scans, evidence briefs, single analyses or report formatting.
 metadata:
   version: 1.1.0
 ---
 
-# 科研任务统筹
 
-记录研究目标、时间边界和交付要求。依次请求检索、去重、原文抽取、数值与引用复核、报告撰写。执行各阶段前必须完整读取 [references/workflow.md](references/workflow.md)；分析原则见 [references/analysis-principles.md](references/analysis-principles.md)。使用宿主已选专家，缺少工具时标注缺口。按研究问题归档每阶段材料、来源和分歧。总结应区分实测、推断与待核实事项。
 
-仅使用当前会话经授权的宿主能力。无法写入或运行时，直接在对话返回结果和限制。
+# Science Research Team Skill
 
-如需联网检索文献，直接调用主会话工具 `search_literature`，仅传公开关键词或标识。已有本轮题录时先复用。根据 rows、failed 和 error 说明可核实的结果和缺口，不使用付费搜索。
+## Overview
+
+A research-and-analysis orchestrator: takes a research question, runs the right combination of literature search, evidence extraction, code-based analysis, and report synthesis, then delivers reports. The skill handles sub-task decomposition, sub-agent dispatch, iteration with revision, file persistence, and reports assembly end-to-end — the user provide the research question, the skill runs the workflow.
+
+## When to Use This Skill
+
+**Use this skill when the user explicitly requests:**
+
+- A research team or a systematic workflow with specialist work and verification.
+- Iterative analysis with independent evaluation and revision before final reporting.
+- A coordinated literature/evidence and data-analysis workflow.
+
+Select only the requested domains. A knowledge-only or data-only workflow is valid when explicitly requested.
+
+**Do NOT use this skill for:**
+
+- Ordinary scientific Q&A, gene/protein summaries, literature scans, or short cited evidence briefs. Use `life-science-evidence-brief` when its source scope fits.
+- A single retrieval, extraction, analysis, evaluation, or report-formatting task. Use the matching individual skill.
+- A request described as "rigorous", "research", or "report" without a request for this coordinated workflow.
+- Planning or reasoning that does not need execution or evidence gathering.
+
+Do not upgrade a lightweight request into a team workflow merely because team tools are available.
+
+## Core Principle
+
+Three principles govern the team:
+
+1. **User-centric** — remember the user's requirements and execute tasks centered on them. Do NOT add scope, change the assignment, or substitute your own preferences for what the user asked.
+2. **Workflow adherence** — follow the specified workflow. Do NOT plan independently, re-design the topology, or skip steps.
+3. **Domain separation** — each sub-agent stays in its lane. Knowledge sub-agents do NOT run code analysis; code-engineer does NOT do literature search; report-writer does NOT re-run analysis.
+
+## Python Package Installation
+
+If you need to install new Python packages, install them through the Tsinghua PyPI mirror for reliability:
+
+```bash
+pip install [python package] -i https://pypi.tuna.tsinghua.edu.cn/simple
+```
+
+## Methodology
+
+The team runs in 5 high-level steps. **You MUST read [references/workflow.md](references/workflow.md) in full before executing any step** using the host's `skill_tool(skill_name="science-research-team", relative_file_path=...)` with the skill name and each continuation path in order (default `SKILL.md`; references as `references/workflow.md`, `references/analysis-principles.md`). The workflow owns each step's detailed execution flow, input formats, validation rules, and iteration rules, and the overview below is not a substitute. Read other attached references only when the task needs them; do not reload pages already present in the current context.
+
+Dispatch roles through the host runtime: launch each role with `subagent_spawn` (its `subagent_type` from the workflow's role table) and collect results with `subagent_wait`.
+
+1. **Coarse-grained intent parsing** — identify active domains (knowledge, data, report), capture scope constraints, and verify sub-agents + skills are present (pause and ask the user for any missing). Knowledge runs first when both data and knowledge are activated.
+2. **Knowledge domain** (if activated) — you plan sub-tasks → dispatches `literature-searcher` / `evidence-extractor` → integrates outputs and applies the schema + content rules as integration principles in one step.
+3. **Data domain** (if activated) — you dispatches `code-engineer` ↔ `result-evaluator` iteration loop with `max_engineer_evaluator_iterations` cap. Revision guidance flows verbatim between rounds.
+4. **Report writing** — you dispatch `report-writer` with Domain Summaries; `report-writer` produces the user's required outputs (or default outputs if none specified). You do NOT write the report.
+5. **Final delivery** — deliver whatever the report-writer produced, with execution summaries.
+
+## Quality Bar
+
+The team run is sound when:
+
+- [ ] Coarse intent parsing correctly identified which domains to activate and in what order.
+- [ ] Data iteration stopped at `ACCEPT_AND_PROCEED` or `max_engineer_evaluator_iterations`, whichever came first.
+- [ ] Analysis Summary carried no fabricated data, no off-scope analysis, no self-evaluation by code-engineer.
+- [ ] Report: every finding traces to its source role; no new claims introduced; contradictions surfaced verbatim.
+- [ ] No new scope was injected by you across iterations; only revision guidance changed between data rounds.
+- [ ] report-writer did NOT re-run analysis, did NOT add claims, did NOT resolve contradictions on its own.
+- [ ] report-writer produced and declared the exact user-requested filename/path (never renamed or prefixed).
+- [ ] You never wrote code, evaluated results, or produced user-required outputs — all were delegated to the respective sub-agents / report-writer.
+
+## Common Mistakes to Avoid
+
+- ❌ Activating both knowledge and data when the user only needs one.
+- ❌ Running knowledge and data in parallel — knowledge must complete first when used as feed-forward.
+- ❌ Paraphrasing or summarizing revision guidance between data rounds.
+- ❌ Raising `max_engineer_evaluator_iterations` mid-loop to keep iterating past the cap.
+- ❌ Modifying evaluation criteria between data rounds.
+
+## Output
+
+You deliver whatever the `report-writer` produced to the user, with:
+- Which domains ran and which round finalized each
+- Any unresolved issues
+- The iteration trail (`accepted` / iteration cap / format error / kick-back retry)
+<!-- Adapted from ScienceDiscovery fdffe03c for WorkSwarm project use. Apache-2.0. -->

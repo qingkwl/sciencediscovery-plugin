@@ -38,19 +38,19 @@ graph TD
 ### Step 1 — Coarse-grained intent parsing
 
 1. Parse the user's request to identify which domains to activate — knowledge research, data analysis, and/or reports — and capture the scope constraints for each activated domain. If both knowledge and data are needed, knowledge runs first so its report can be passed as feed-forward to the data domain.
-2. Verify that every required sub-agent and its supporting skill actually exist. Each role is a built-in specialist; dispatch it by passing its `specialistId` to the `task` tool so its fixed instructions, skills, and connectors are applied.
+2. Verify that every required sub-agent and its supporting skill actually exist. Each role is provided as a registered subagent type; dispatch it by passing its `subagent_type` (see table below) to the `subagent_spawn` tool so its fixed instructions are applied.
 
-| Domain | Required Sub-agent | specialistId | Required skill |
+| Domain | Required Sub-agent | subagent type | Required skill |
 |---|---|---|---|
-| Knowledge | `literature-searcher` | `builtin-literature-searcher` | `skills/literature-searcher/` |
-| Knowledge | `evidence-extractor` | `builtin-evidence-extractor` | `skills/evidence-extractor/` |
-| Data | `code-engineer` | `builtin-code-engineer` | `skills/code-engineer/` |
-| Data | `result-evaluator` | `builtin-result-evaluator` | `skills/result-evaluator/` |
-| Report | `report-writer` | `builtin-report-writer` | `skills/report-writer/` |
+| Knowledge | `literature-searcher` | `sd-literature-searcher` | `skills/literature-searcher/` |
+| Knowledge | `evidence-extractor` | `sd-evidence-extractor` | `skills/evidence-extractor/` |
+| Data | `code-engineer` | `sd-code-engineer` | `skills/code-engineer/` |
+| Data | `result-evaluator` | `sd-result-evaluator` | `skills/result-evaluator/` |
+| Report | `report-writer` | `sd-report-writer` | `skills/report-writer/` |
 
 **Existence check only** — for each required skill, confirm two things and stop: (1) the skill directory exists, (2) it contains a `SKILL.md`. Do NOT read the skill's contents here; that is the sub-agent's own job when it runs, and reading it now wastes context.
 
-**Dispatching** — when launching a role, always pass its `specialistId` (from the table above) to the `task` tool. The specialist carries the role's fixed system prompt; the brief and prompt you pass are the task-specific goal and inputs. Do not rely on `subagent_type` alone.
+**Dispatching** — when launching a role, always pass its `subagent_type` (from the table above) to the `subagent_spawn` tool, then retrieve results with `subagent_wait`. The registered type carries the role's fixed system prompt; the brief and prompt you pass are the task-specific goal and inputs. Inputs go in the task prompt directly; the child does not share the parent session context.
 
 **On missing sub-agent or skill** — pause the task and tell the user which one is missing, then wait for the user to configure it before continuing. Do NOT silently fall back to writing the missing piece yourself.
 
@@ -90,7 +90,7 @@ Run knowledge discovery and evidence extraction, then integrate findings into a 
 
 #### Step 2.2 — Dispatch literature-searcher
 
-1. Launch literature-searcher via the `task` tool, setting `specialistId=builtin-literature-searcher`, with the sub-task brief (see input format below) — inputs are passed in the task prompt directly
+1. Launch literature-searcher via the `subagent_spawn` tool, setting `subagent_type=sd-literature-searcher`, with the sub-task brief (see input format below) — inputs are passed in the task prompt directly
    - Input Format
 
    ```markdown
@@ -133,7 +133,7 @@ Run knowledge discovery and evidence extraction, then integrate findings into a 
 
 #### Step 2.3 — Dispatch evidence-extractor
 
-1. Launch evidence-extractor via the `task` tool, setting `specialistId=builtin-evidence-extractor`, with the sub-task brief (see input format below) — inputs are passed in the task prompt directly
+1. Launch evidence-extractor via the `subagent_spawn` tool, setting `subagent_type=sd-evidence-extractor`, with the sub-task brief (see input format below) — inputs are passed in the task prompt directly
    - Input Format
 
    ```markdown
@@ -204,7 +204,7 @@ Run computational analysis through an evaluate-and-revise loop, then finalize th
 
 #### Step 3.1 — Dispatch code-engineer (round 1)
 
-1. Launch code-engineer via the `task` tool, setting `specialistId=builtin-code-engineer`, with the analysis sub-task brief (see input format below) — inputs are passed in the task prompt directly
+1. Launch code-engineer via the `subagent_spawn` tool, setting `subagent_type=sd-code-engineer`, with the analysis sub-task brief (see input format below) — inputs are passed in the task prompt directly
    - Derive deliverables from the user's request. For a small descriptive task, prefer input data, one reproducible script, compact structured results and a short generated summary. Do not add figures, sensitivity analyses, a full Markdown rendering of every table, or extra statistics unless requested or needed to establish correctness. Do not expand the task merely to satisfy a default output example.
    - For grouping, require a small normalization/projection step plus `grouping_plan.json` and a successful `check_groups.py --require-dimensions` result BEFORE writing the full analysis. The plan must map metric, actual exposure/contrast, population, time horizon and units to checked fields (or justify a scientifically inapplicable dimension explicitly). Gene scope and ratio units alone are not enough. Check every grouping family, not just one selected table. Missing conditions remain gaps or separately reported rows; never invent equivalence to obtain a multi-observation group.
    - Input Format
@@ -238,7 +238,7 @@ Run computational analysis through an evaluate-and-revise loop, then finalize th
 
 #### Step 3.2 — Dispatch result-evaluator
 
-1. Launch result-evaluator via the `task` tool, setting `specialistId=builtin-result-evaluator`, with the evaluation sub-task brief (see input format below) — inputs are passed in the task prompt directly
+1. Launch result-evaluator via the `subagent_spawn` tool, setting `subagent_type=sd-result-evaluator`, with the evaluation sub-task brief (see input format below) — inputs are passed in the task prompt directly
    - Input Format
 
    ```markdown
@@ -280,7 +280,7 @@ Run computational analysis through an evaluate-and-revise loop, then finalize th
    - go to Step 3.4
 2. If the decision is `REVISE_AND_RETRY` and the current round is below `max_engineer_evaluator_iterations`(default as 3):
    - Increment the round
-   - Re-launch code-engineer via the `task` tool with the original objective + data description + evaluation criteria + revision guidance passed verbatim
+   - Re-launch code-engineer via the `subagent_spawn` tool with the original objective + data description + evaluation criteria + revision guidance passed verbatim
    - When supported, use `inputSources` with the preceding engineer task ID and explicit paths to its existing code, data, results and generated summary. Repair that package rather than rebuilding it from the original evidence alone.
 3. If the decision is `REVISE_AND_RETRY` and the cap is hit:
    - Finalize with the latest output from code-engineer and mark `[DATA INCOMPLETE — iteration cap]`
@@ -329,7 +329,7 @@ Always dispatch the report-writer to produce outputs. If the user specified outp
 
 #### Step 5.1 — Dispatch report-writer
 
-1. Launch report-writer via the `task` tool, setting `specialistId=builtin-report-writer`, with the dispatch brief (see input format below) — inputs are passed in the task prompt directly
+1. Launch report-writer via the `subagent_spawn` tool, setting `subagent_type=sd-report-writer`, with the dispatch brief (see input format below) — inputs are passed in the task prompt directly
    - Deliver actual inputs as tool arguments, not merely path names in prose. Use `inputSources` for the evaluated compact results and generated summary, pinned with `snapshotFromTaskId`, and explicit `inputPaths` for additional parent files. Put these same child-local paths in `brief.inputRequirements` so an incomplete handoff fails before the writer starts. Saying that supporting files exist in the parent/project workspace is not file delivery.
    - For example, for an engineer package that produced `analysis_results.json` and `results_summary.md`, use `inputSources: [{subagentId: "<engineer-task>", snapshotFromTaskId: "<evaluator-task>", paths: ["analysis_results.json", "results_summary.md"]}]`, `inputPaths: ["knowledge_summary.md"]`, and `brief.inputRequirements: ["analysis_results.json", "results_summary.md", "knowledge_summary.md"]`. Substitute the actual produced/reviewed filenames; do not assume these names exist. After a repair, obtain the appropriate verification/version receipt rather than pinning changed files to the old evaluation.
    - Input Format
@@ -382,3 +382,4 @@ Keep the final reply concise (do not paste the entire report body into chat). De
    - Which domains ran, which round finalized each
    - Any unresolved issues
    - The iteration trail (`accepted` / iteration cap / format error / kick-back retry)
+<!-- Adapted from ScienceDiscovery fdffe03c for WorkSwarm project use. Apache-2.0. -->
