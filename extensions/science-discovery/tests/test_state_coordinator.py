@@ -273,6 +273,73 @@ class Mutation(unittest.IsolatedAsyncioTestCase):
             await recovery.mutate(ops, ref, lambda snap: {"disabled": True})
         self.assertEqual(calls, ["get", ("set", 0)] * 3)
 
+    async def test_mutate_rechecks_the_committed_revision_with_capture(self):
+        value = {"active": 0, "mode": "tree", "branches": [{"name": "Q", "notes": []}]}
+        host, ops = self.host(value, version=1)
+        seen = []
+
+        def contend(host, ref, proposal, expected_version):
+            if host.set_calls == 1:
+                # The write commits at version 2, then another writer replaces
+                # it before the post-write capture runs.
+                newer = copy.deepcopy(proposal)
+                newer["branches"][0]["notes"] = ["外部写入"]
+                host.snap = StateSnapshot(True, newer, 3)
+                return NS(is_set=True, version=2)
+            if expected_version != host.snap.version:
+                return NS(is_set=False)
+            host.snap = StateSnapshot(True, copy.deepcopy(proposal), host.snap.version + 1)
+            return NS(is_set=True, version=host.snap.version)
+
+        host.write = contend
+
+        def add_note(snap):
+            seen.append(snap.version)
+            fresh = copy.deepcopy(snap.value)
+            fresh["branches"][0]["notes"].append("本次更新")
+            return fresh
+
+        with tempfile.TemporaryDirectory() as root, patch.object(
+                recovery.setup_sd, "STATE_DIR", Path(root)):
+            saved = await recovery.mutate(ops, ui.STATE, add_note)
+        self.assertEqual(seen, [1, 3])
+        self.assertEqual(host.set_calls, 2)
+        self.assertEqual(saved.version, 4)
+        self.assertEqual(saved.value["branches"][0]["notes"], ["外部写入", "本次更新"])
+        self.assertEqual(host.snap.value["branches"][0]["notes"], ["外部写入", "本次更新"])
+
+    async def test_mutate_reports_conflict_when_the_post_write_check_keeps_failing(self):
+        value = {"active": 0, "mode": "tree", "branches": [{"name": "Q", "notes": []}]}
+        host, ops = self.host(value, version=1)
+
+        def supersede(host, ref, proposal, expected_version):
+            committed = host.snap.version + 1
+            host.snap = StateSnapshot(True, copy.deepcopy(proposal), committed)
+            # Another writer advances the document right after the commit.
+            host.snap = StateSnapshot(True, copy.deepcopy(proposal), committed + 1)
+            return NS(is_set=True, version=committed)
+
+        host.write = supersede
+        with tempfile.TemporaryDirectory() as root, patch.object(
+                recovery.setup_sd, "STATE_DIR", Path(root)), patch.object(
+                recovery, "capture", wraps=recovery.capture) as captured:
+            with self.assertRaises(recovery.StateConflict):
+                await recovery.mutate(ops, ui.STATE, lambda snap: dict(copy.deepcopy(snap.value), page="evolve"))
+        self.assertEqual(host.set_calls, 3)
+        self.assertEqual(captured.await_count, 3)
+
+    async def test_mutate_confirms_the_written_revision_through_capture(self):
+        value = {"active": 0, "mode": "tree", "branches": [{"name": "Q", "notes": []}]}
+        host, ops = self.host(value, version=1)
+        with tempfile.TemporaryDirectory() as root, patch.object(
+                recovery.setup_sd, "STATE_DIR", Path(root)), patch.object(
+                recovery, "capture", wraps=recovery.capture) as captured:
+            saved = await recovery.mutate(
+                ops, ui.STATE, lambda snap: dict(copy.deepcopy(snap.value), page="evolve"))
+        self.assertEqual(saved.version, 2)
+        self.assertEqual(captured.await_count, 1)
+        self.assertEqual(captured.await_args.args[1], ui.STATE)
+
 
 class WriteCallers(unittest.IsolatedAsyncioTestCase):
     def host(self, value, version=1):

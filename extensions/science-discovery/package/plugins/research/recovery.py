@@ -408,7 +408,16 @@ async def mutate(ops, ref, change, *, attempts=3):
                     continue
                 raise StateConflict(CONFLICT_NOTICE)
             version = getattr(result, "version", None)
-            if type(version) is not int:
+            if type(version) is int:
+                # Read-after-write barrier: confirm the committed host revision
+                # through capture (I3).  A different revision means another
+                # writer replaced the value; recompute on a fresh read.
+                checked = await capture(ops, ref)
+                if checked["revision"] != str(version):
+                    if attempt + 1 < attempts:
+                        continue
+                    raise StateConflict(CONFLICT_NOTICE)
+            else:
                 version = snap.version + 1
             return StateSnapshot(True, _json_clone(proposal), version)
     raise StateConflict(CONFLICT_NOTICE)
