@@ -275,7 +275,8 @@ async def capture(ops, ref):
     captured value can never alias the snapshot it came from.
     """
     snap = await get(ops, ref)
-    value = None if snap.value is None else _json_clone(snap.value)
+    value = getattr(snap, "value", None)
+    value = None if value is None else _json_clone(value)
     return {"revision": str(snap.version), "value": value}
 
 
@@ -397,8 +398,9 @@ async def mutate(ops, ref, change, *, attempts=3):
             proposal = change(snap)
             if proposal is None:
                 return None
+            expected = snap.version
             try:
-                result = await put(ops, ref, proposal, expected_version=snap.version)
+                result = await put(ops, ref, proposal, expected_version=expected)
             except StateConflict:
                 if attempt + 1 < attempts:
                     continue
@@ -418,6 +420,6 @@ async def mutate(ops, ref, change, *, attempts=3):
                         continue
                     raise StateConflict(CONFLICT_NOTICE)
             else:
-                version = snap.version + 1
+                version = expected + 1
             return StateSnapshot(True, _json_clone(proposal), version)
     raise StateConflict(CONFLICT_NOTICE)

@@ -935,3 +935,120 @@ class StateReads(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"status": "not_found"})
         read.assert_awaited_once()
         self.assertEqual(read.await_args.args[1:], (turn, ui.STATE))
+
+
+class TurnSnapshots(unittest.IsolatedAsyncioTestCase):
+    """K4: one versioned state snapshot and graph preference per turn."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = patch.object(recovery.setup_sd, "STATE_DIR", Path(self.tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def host(self, state, version=1, disabled=False):
+        class Host:
+            def __init__(self, snap, pref):
+                self.snap = snap
+                self.pref = pref
+                self.reads = []
+                self.set_refs = []
+
+            async def get(self, ref):
+                scope = getattr(ref, "scope", "")
+                self.reads.append(scope)
+                target = self.pref if scope == "application" else self.snap
+                return StateSnapshot(
+                    target.exists, copy.deepcopy(target.value), target.version)
+
+            async def set(self, ref, value, *, expected_version):
+                scope = getattr(ref, "scope", "")
+                self.set_refs.append(scope)
+                target = self.pref if scope == "application" else self.snap
+                if expected_version != target.version:
+                    return NS(is_set=False)
+                updated = StateSnapshot(True, copy.deepcopy(value), target.version + 1)
+                if scope == "application":
+                    self.pref = updated
+                else:
+                    self.snap = updated
+                return NS(is_set=True, version=updated.version)
+
+        host = Host(
+            StateSnapshot(True, copy.deepcopy(state), version),
+            StateSnapshot(True, {"disabled": disabled}, 3),
+        )
+        ops = NS(session_context=NS(session_id="turn-snap", metadata={"user_id": "id"}),
+                 state=NS(get=host.get, set=host.set),
+                 ui=NS(render=AsyncMock()),
+                 tool=NS(register=AsyncMock()),
+                 session=NS(model=AsyncMock(return_value="m")))
+        return host, ops
+
+    @staticmethod
+    def event(content, turn="t1"):
+        import json
+        msg = {"type": "user input", "origin_kind": "external_user_authored",
+               "source": "webui", "content": content}
+        return NS(event_input=NS(turn_id=turn, text="你收到一条消息：\n" + json.dumps(msg)))
+
+    async def test_start_records_the_turn_snapshot_version_and_graph_preference(self):
+        for disabled, version in ((True, 2), (False, 5)):
+            state = ui.unpack(NS(exists=False))
+            state.update(mode="tree", page="tree", branches=[{"name": "Q", "notes": []}])
+            host, ops = self.host(state, version=version, disabled=disabled)
+            plugin = ui.Research()
+            with patch.object(recovery, "capture", wraps=recovery.capture) as capture:
+                await plugin.start(self.event("你好"), ops, AsyncMock(return_value="out"))
+            capture.assert_awaited_once()
+            self.assertEqual(capture.await_args.args[1], ui.graph_setting(ops))
+            self.assertEqual(host.reads, ["session", "application"])
+            turn = plugin.inflight[plugin.sid(ops)]
+            self.assertIn("brief", turn)
+            self.assertEqual(turn["state_version"], version)
+            self.assertIs(turn["graph_disabled"], disabled)
+            snap = await recovery.snapshot_or_get(ops, turn, ui.STATE)
+            self.assertEqual(snap.version, version)
+            self.assertEqual(snap.value["mode"], "tree")
+
+    async def test_start_updates_the_declared_version_after_it_commits(self):
+        state = ui.unpack(NS(exists=False))
+        state.update(mode="tree", page="tree", branches=[{"name": "主问题", "notes": []}])
+        host, ops = self.host(state, version=1, disabled=True)
+        plugin = ui.Research()
+        await plugin.start(self.event("17 加 25"), ops, AsyncMock(return_value="out"))
+        turn = plugin.inflight[plugin.sid(ops)]
+        self.assertIn("session", host.set_refs)
+        self.assertEqual(host.snap.version, 2)
+        self.assertEqual(turn["state_version"], host.snap.version)
+        self.assertIs(turn["graph_disabled"], True)
+
+    async def test_ready_reads_the_turn_snapshot_without_rereading_state(self):
+        state = ui.unpack(NS(exists=False))
+        state.update(mode="tree", page="tree", branches=[{"name": "Q", "notes": []}],
+                     last_reply="req-1")
+        host, ops = self.host(state, version=4)
+        plugin = ui.Research()
+        plugin.inflight[plugin.sid(ops)] = dict(state=state, state_version=4)
+        ops.state = NS(get=AsyncMock(side_effect=AssertionError("live read")), set=host.set)
+        event = NS(event_input=NS(target=NS(
+            slot_id=ui.AFTER, instance_key="req-1", session_id="turn-snap", package_id="")))
+        done = AsyncMock(return_value="rendered")
+        self.assertEqual(await plugin.ready(event, ops, done), "rendered")
+        ops.ui.render.assert_awaited_once()
+        done.assert_awaited_once()
+
+    async def test_ready_without_a_versioned_turn_falls_back_to_live_state(self):
+        state = ui.unpack(NS(exists=False))
+        state.update(mode="tree", page="tree", branches=[{"name": "Q", "notes": []}],
+                     last_reply="req-2")
+        host, ops = self.host(state, version=3)
+        plugin = ui.Research()
+        plugin.inflight[plugin.sid(ops)] = dict(state=state)
+        event = NS(event_input=NS(target=NS(
+            slot_id=ui.AFTER, instance_key="req-2", session_id="turn-snap", package_id="")))
+        self.assertEqual(await plugin.ready(event, ops, AsyncMock(return_value="rendered")),
+                         "rendered")
+        ops.ui.render.assert_awaited_once()
+        self.assertEqual(host.reads, ["session"])

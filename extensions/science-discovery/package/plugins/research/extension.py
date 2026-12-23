@@ -4353,7 +4353,12 @@ class Research:
         req = event.event_input.target
         if req.slot_id == AFTER:
             if req.instance_key and req.session_id and req.package_id in ("", PKG):
-                state = unpack(await recovery.get(ops, STATE))
+                turn = self.inflight.get(self.sid(ops))
+                if (turn and isinstance(turn.get("state"), dict)
+                        and type(turn.get("state_version")) is int):
+                    state = turn["state"]
+                else:
+                    state = unpack(await recovery.get(ops, STATE))
                 if (
                     req.instance_key
                     in (
@@ -6112,6 +6117,11 @@ class Research:
             snap = await recovery.get(ops, STATE)
             st = unpack(snap)
             await self.attach_defaults(ops, st)
+            pref = await recovery.capture(ops, graph_setting(ops))
+            graph_disabled = (
+                isinstance(pref.get("value"), dict) and bool(pref["value"].get("disabled"))
+            )
+            version = snap.version
             q, skills = composer.message(event.event_input.text)
             tree_config = None
             if st.get("tree_submission"):
@@ -6121,6 +6131,7 @@ class Research:
                 st.pop("tree_submission")
                 await self.commit_state(ops, snap, st)
                 snap = await recovery.get(ops, STATE)
+                version = snap.version
                 if unpack(snap) != st:
                     tree_config = None
                     st = unpack(snap)
@@ -6130,9 +6141,11 @@ class Research:
                 # Decide before inference and registration. An explicit opt-out
                 # also overrides natural-language requests to launch a workflow.
                 self.inflight[sid] = dict(
-                    brief=brief, state=st, mode=st["mode"], passive=True, attached=True,
-                    lookup_only=bool(st.get("plain_chat")), user_query=q,
-                    turn=event.event_input.turn_id, since=time.monotonic(), trace=[],
+                    brief=brief, state=st, state_version=version,
+                    graph_disabled=graph_disabled, mode=st["mode"], passive=True,
+                    attached=True, lookup_only=bool(st.get("plain_chat")),
+                    user_query=q, turn=event.event_input.turn_id,
+                    since=time.monotonic(), trace=[],
                 )
                 return output
             runner = sd_runner.binding(sid)
@@ -6140,7 +6153,8 @@ class Research:
                 await agent_tools.register(ops, runner_only=True)
                 self.inflight[sid] = dict(
                     runner_target=runner.runner if runner else "", base_only=True, passive=True,
-                    state=st, attached=True, mode="off", user_query=q, trace=[],
+                    state=st, state_version=version, graph_disabled=graph_disabled,
+                    attached=True, mode="off", user_query=q, trace=[],
                     turn=event.event_input.turn_id, since=time.monotonic(),
                     request_id=req if time.monotonic() - when < 120 else None,
                 )
@@ -6170,12 +6184,16 @@ class Research:
             guide = bare_skill_help(st, q) if bare else entry_guide(st, q, skills)
             if guide:
                 self.inflight[sid] = dict(
-                    passive=True, mode=st["mode"], state=st, local_reply=guide,
+                    passive=True, mode=st["mode"], state=st, state_version=version,
+                    graph_disabled=graph_disabled, local_reply=guide,
                     turn=event.event_input.turn_id, since=time.monotonic(), trace=[],
                     facts="{}", control=composer.Notice("已在本地显示科研操作说明。"),
                 )
                 if st != unpack(snap):
-                    await self.commit_state(ops, snap, st)
+                    saved = await self.commit_state(ops, snap, st)
+                    if saved is not None:
+                        version = saved.version
+                        self.inflight[sid]["state_version"] = version
                     await self.chat_refresh(ops, st)
                 return output
             current = st.get("design") or {}
@@ -6184,7 +6202,8 @@ class Research:
                     and current["status"] in ("design", "running", "checking")
                     and current.get("kind") == "program"):
                 self.inflight[sid] = dict(
-                    passive=True, mode=st["mode"], state=st, attached=True,
+                    passive=True, mode=st["mode"], state=st, state_version=version,
+                    graph_disabled=graph_disabled, attached=True,
                     local_reply="已保留当前程序实验，没有重复提交。查看 Evolve 进度，或结束当前实验后再创建。",
                     turn=event.event_input.turn_id, since=time.monotonic(), trace=[],
                     facts="{}", control=composer.Notice("保留当前实验。"),
@@ -6204,7 +6223,8 @@ class Research:
                         and current.get("objective") and not current.get("new")):
                     reason = "已保留当前实验。请先完成或取消该实验。"
                 self.inflight[sid] = dict(
-                    base_only=True, passive=True, state=st, mode=st["mode"], attached=True,
+                    base_only=True, passive=True, state=st, state_version=version,
+                    graph_disabled=graph_disabled, mode=st["mode"], attached=True,
                     user_query=q, request_id=req if time.monotonic() - when < 120 else None,
                     turn=event.event_input.turn_id, since=time.monotonic(), trace=[],
                     local_reply=reason, grading=grading,
@@ -6240,10 +6260,13 @@ class Research:
                 else:
                     reply = await report_files.pin_upload(ops, st, upload[1].strip())
                     if st != unpack(snap):
-                        await self.commit_state(ops, snap, st)
+                        saved = await self.commit_state(ops, snap, st)
+                        if saved is not None:
+                            version = saved.version
                         await self.chat_refresh(ops, st)
                 self.inflight[sid] = dict(
-                    passive=True, mode=st["mode"], state=st, local_reply=reply,
+                    passive=True, mode=st["mode"], state=st, state_version=version,
+                    graph_disabled=graph_disabled, local_reply=reply,
                     turn=event.event_input.turn_id, since=time.monotonic(), trace=[],
                     facts="{}", control=composer.Notice("仅处理当前会话中指定的上传文件。"),
                 )
@@ -6262,10 +6285,13 @@ class Research:
                         and not output_files.command_reference(path)):
                     st["preview_link"] = dict(path=path, key=uuid.uuid4().hex[:20])
                     reply = "点击输入框下方的「用 SD 预览」打开文件。"
-                await self.commit_state(ops, snap, st)
+                saved = await self.commit_state(ops, snap, st)
+                if saved is not None:
+                    version = saved.version
                 await ops.ui.render(UiRenderInput(RenderTarget(sid[1], BAR, PKG, "mode")))
                 self.inflight[sid] = dict(
-                    passive=True, mode=st["mode"], state=st,
+                    passive=True, mode=st["mode"], state=st, state_version=version,
+                    graph_disabled=graph_disabled,
                     turn=event.event_input.turn_id, since=time.monotonic(),
                     trace=[], local_reply=reply, facts="{}",
                     control=composer.Notice(reply),
@@ -6279,6 +6305,8 @@ class Research:
                     passive=True,
                     mode=st["mode"],
                     state=st,
+                    state_version=version,
+                    graph_disabled=graph_disabled,
                     turn=event.event_input.turn_id,
                     since=time.monotonic(),
                     trace=[],
@@ -6336,6 +6364,8 @@ class Research:
                     passive=True,
                     mode=st["mode"],
                     state=st,
+                    state_version=version,
+                    graph_disabled=graph_disabled,
                     turn=event.event_input.turn_id,
                     since=time.monotonic(),
                     trace=[],
@@ -6346,7 +6376,9 @@ class Research:
                         "已在本地处理研究进度。不要再调用工具。"
                     ),
                 )
-                await self.commit_state(ops, snap, st)
+                saved = await self.commit_state(ops, snap, st)
+                if saved is not None:
+                    self.inflight[sid]["state_version"] = saved.version
                 await self.chat_refresh(ops, st)
                 return output
             from . import report_refs
@@ -6516,14 +6548,17 @@ class Research:
                 self.inflight[sid] = dict(
                     base_only=True, passive=True, attached=True, user_query=q,
                     request_id=req if time.monotonic() - when < 180 else None,
-                    state=st, mode="evolve", turn=event.event_input.turn_id,
+                    state=st, state_version=version, graph_disabled=graph_disabled,
+                    mode="evolve", turn=event.event_input.turn_id,
                     since=time.monotonic(), trace=[],
                 )
                 return output
             if control or st.pop("picker", None) or (q and st["mode"] != "off"):
                 st.pop("picker", None)
                 st.pop("pending", None)
-                await self.commit_state(ops, snap, st)
+                saved = await self.commit_state(ops, snap, st)
+                if saved is not None:
+                    version = saved.version
             if st["mode"] != "off":
                 # A reviewed design has a single source of truth. Do not have a
                 # second chat completion invent different files or test cases.
@@ -6601,6 +6636,8 @@ class Research:
                     control=control,
                     facts=composer.facts(st),
                     state=st,
+                    state_version=version,
+                    graph_disabled=graph_disabled,
                     turn=event.event_input.turn_id,
                     ix=st["active"],
                     mode=st["mode"],
@@ -6633,6 +6670,8 @@ class Research:
                     passive=True,
                     turn=event.event_input.turn_id,
                     state=st,
+                    state_version=version,
+                    graph_disabled=graph_disabled,
                     mode="off",
                     since=time.monotonic(),
                     trace=[],
