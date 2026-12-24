@@ -118,17 +118,17 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                   networkPolicy="none", kernelMode="ephemeral")
         written = dict(ok, createdFiles=["report.md", "src/plot.py"],
                        modifiedFiles=["data.csv"])
-        with patch.object(runner, "request", return_value=written):
+        with patch.object(runner, "request", return_value=(written, 200)):
             result = runner.dispatch(self.b, "python plot.py", "operation")
         self.assertEqual(result["createdFiles"], ["report.md", "src/plot.py"])
         self.assertEqual(result["modifiedFiles"], ["data.csv"])
         # A runner that does not report them (older runner) still yields the two keys.
-        with patch.object(runner, "request", return_value=ok):
+        with patch.object(runner, "request", return_value=(ok, 200)):
             result = runner.dispatch(self.b, "pwd", "operation")
         self.assertEqual(result["createdFiles"], [])
         self.assertEqual(result["modifiedFiles"], [])
         # Only lists of strings are kept; anything else is read as "nothing reported".
-        with patch.object(runner, "request", return_value=dict(ok, createdFiles="report.md")):
+        with patch.object(runner, "request", return_value=(dict(ok, createdFiles="report.md"), 200)):
             result = runner.dispatch(self.b, "pwd", "operation")
         self.assertEqual(result["createdFiles"], [])
 
