@@ -4374,13 +4374,15 @@ class Research:
                     )
             return await next_handler(event)
         if req.package_id in ("", PKG) and req.session_id:
-            if req.slot_id == PANEL and req.instance_key == "reader":
+            # The host sends one slot-level ready (empty instance_key) that covers every
+            # contribution in the slot, so it must render both the reader and the slot default.
+            if req.slot_id == PANEL and req.instance_key in ("", "reader"):
                 await self.open_reader(
                     ops, RenderTarget(req.session_id, PANEL, PKG, "reader")
                 )
-                return await next_handler(event)
-            if req.instance_key in ("", SLOTS[req.slot_id]):
-                target = RenderTarget(req.session_id, req.slot_id, PKG, SLOTS[req.slot_id])
+            default_key = SLOTS.get(req.slot_id)
+            if default_key and req.instance_key in ("", default_key):
+                target = RenderTarget(req.session_id, req.slot_id, PKG, default_key)
                 await ops.ui.render(UiRenderInput(target))
         return await next_handler(event)
 

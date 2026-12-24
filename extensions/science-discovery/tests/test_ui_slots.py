@@ -156,13 +156,20 @@ class ReadyRouting(unittest.IsolatedAsyncioTestCase):
         self.ops.ui.render.assert_awaited_once_with(ui.UiRenderInput(target))
         nxt.assert_awaited_once()
 
-    async def test_empty_panel_ready_renders_notebook_only(self):
+    async def test_empty_panel_ready_renders_reader_and_notebook(self):
+        # The host sends one slot-level ready (empty instance_key) per slot; it must
+        # produce both right-panel contributions so the reader tab is discoverable.
         target = ui.RenderTarget("session", ui.PANEL, ui.PKG, "")
-        result, _ = await self.ready(target)
+        result, nxt = await self.ready(target)
         self.assertEqual(result, "receipt")
-        self.ops.ui.render.assert_awaited_once_with(
-            ui.UiRenderInput(ui.RenderTarget("session", ui.PANEL, ui.PKG, "notebook"))
+        self.assertEqual(
+            [call.args[0] for call in self.ops.ui.render.await_args_list],
+            [
+                ui.UiRenderInput(ui.RenderTarget("session", ui.PANEL, ui.PKG, "reader")),
+                ui.UiRenderInput(ui.RenderTarget("session", ui.PANEL, ui.PKG, "notebook")),
+            ],
         )
+        nxt.assert_awaited_once()
 
     async def test_notebook_ready_renders_notebook(self):
         target = ui.RenderTarget("session", ui.PANEL, ui.PKG, "notebook")
