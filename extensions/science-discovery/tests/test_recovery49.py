@@ -176,3 +176,150 @@ class Cases(unittest.IsolatedAsyncioTestCase):
             for k, v in (("team_name","other"),("session_id","other"),("user_id","bob"),("channel_id","mail")):
                 lookup.return_value=dict(saved,**{k:v})
                 self.assertIsNone(recovery.location(ops,ui.STATE))
+
+
+class RestartRecovery(unittest.IsolatedAsyncioTestCase):
+    """L3: an active research session survives a restart from the private copy."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patcher = patch.object(recovery.setup_sd, "STATE_DIR", Path(self.tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    class Host:
+        def __init__(self):
+            self.snap = StateSnapshot(False)
+            self.sets = 0
+
+        async def get(self, ref):
+            if getattr(ref, "scope", "") == "application":
+                return StateSnapshot(False)
+            return StateSnapshot(
+                self.snap.exists, copy.deepcopy(self.snap.value), self.snap.version)
+
+        async def set(self, ref, value, *, expected_version):
+            if getattr(ref, "scope", "") == "application":
+                return NS(is_set=True, version=expected_version + 1)
+            self.sets += 1
+            if expected_version != self.snap.version:
+                return NS(is_set=False)
+            self.snap = StateSnapshot(
+                True, copy.deepcopy(value), self.snap.version + 1)
+            return NS(is_set=True, version=self.snap.version)
+
+    def ops(self, host):
+        return NS(
+            session_context=NS(session_id="restart-l3", metadata={"user_id": "id"}),
+            state=NS(get=host.get, set=host.set),
+            ui=NS(render=AsyncMock(), release_resources=AsyncMock()),
+            tool=NS(register=AsyncMock()),
+            session=NS(model=AsyncMock(return_value="model-must-not-run")),
+        )
+
+    async def seed(self):
+        """Start a research turn with a pending design, then clear the host."""
+        host = self.Host()
+        ops = self.ops(host)
+        state = ui.unpack(NS(exists=False))
+        state.update(mode="tree", page="tree", branches=[{"name": "主问题", "notes": []}])
+        design = experiment.create(state, "改写摘要")
+        design.update(step=3, auto=True, launch=True, history=["已核对"], probe={"size": 55})
+        await recovery.put(ops, ui.STATE, state, expected_version=0)
+        # The host snapshot is lost on restart; only the private copy remains.
+        restart = self.Host()
+        return restart, self.ops(restart), design
+
+    async def test_restart_restores_research_mode_for_active_ready_and_prompt(self):
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class Result:
+            sections: tuple
+
+        host, ops, design = await self.seed()
+        self.assertFalse(host.snap.exists)
+        path = recovery.location(ops, ui.STATE)
+        self.assertTrue(path.is_file())
+        snap = await recovery.get(ops, ui.STATE)
+        self.assertTrue(snap.exists)
+        self.assertEqual(snap.value["mode"], "evolve")
+        restored = ui.unpack(snap)
+        self.assertEqual(restored["mode"], "evolve")
+        self.assertEqual(restored["design"]["id"], design["id"])
+        self.assertEqual(restored["design"]["step"], 1)
+        self.assertTrue(restored["design"]["restoredDesign"])
+        self.assertFalse(restored["design"]["auto"])
+        self.assertEqual(restored["design"]["history"], [])
+        self.assertNotIn("launch", restored["design"])
+        self.assertNotIn("probe", restored["design"])
+        self.assertFalse({"pending", "outputs", "export_token"} & set(restored))
+
+        plugin = ui.Research()
+        active = await plugin.active(ops)
+        self.assertIsNotNone(active)
+        self.assertEqual(active["mode"], "evolve")
+        self.assertTrue(active["design"]["restoredDesign"])
+
+        done = AsyncMock(return_value="rendered")
+        event = NS(event_input=NS(target=NS(
+            slot_id=ui.PANEL, instance_key="notebook",
+            session_id="restart-l3", package_id="")))
+        self.assertEqual(await plugin.ready(event, ops, done), "rendered")
+        ops.ui.render.assert_awaited_once_with(
+            ui.UiRenderInput(ui.RenderTarget("restart-l3", ui.PANEL, ui.PKG, "notebook")))
+        done.assert_awaited_once()
+
+        turn_state = copy.deepcopy(restored)
+        plugin.inflight[plugin.sid(ops)] = dict(
+            mode="evolve", state=turn_state, state_version=snap.version,
+            ix=0, turn="t2", facts="", control="", user_query="继续")
+        with patch.object(recovery, "get", AsyncMock(
+                side_effect=AssertionError("prompt re-read state"))) as read, \
+                patch.object(recovery, "view", wraps=recovery.view) as view:
+            rendered = await plugin.prompt(
+                NS(event_input=NS(tools=())), ops, AsyncMock(return_value=Result(())))
+            read.assert_not_awaited()
+        body = rendered.sections[0].text
+        self.assertIn("SD_RESEARCH", body)
+        self.assertIn("Evolve", body)
+        self.assertTrue(any(
+            call.args[:2] == (turn_state, "prompt") for call in view.call_args_list))
+
+    async def test_refresh_shows_progress_card_without_rerunning_experiment(self):
+        host, ops, design = await self.seed()
+        path = recovery.location(ops, ui.STATE)
+        before = path.read_bytes()
+        plugin = ui.Research()
+        event = NS(
+            event_type="ui.render",
+            event_input=ui.UiRenderInput(
+                ui.RenderTarget("restart-l3", ui.PANEL, ui.PKG, "notebook")))
+        done = AsyncMock(return_value=NS(status="delivered"))
+        with patch.object(experiment, "message", AsyncMock(
+                side_effect=AssertionError("experiment rerun"))) as message, \
+                patch.object(ui.runtime_client, "one", AsyncMock(
+                    side_effect=AssertionError("runtime rerun"))) as runtime, \
+                patch.object(ui.assist, "session_model", AsyncMock(
+                    side_effect=AssertionError("model rerun"))) as model:
+            self.assertEqual(await plugin.render(event, ops, done), NS(status="delivered"))
+        done.assert_awaited_once()
+        card = str(done.await_args.args[0].event_input.root)
+        self.assertIn("实验进展", card)
+        self.assertIn("等待确认", card)
+        self.assertIn("改写摘要", card)
+        self.assertIn("什么算更好", card)
+        self.assertIn("步骤 1 / 4", card)
+        message.assert_not_awaited()
+        runtime.assert_not_awaited()
+        model.assert_not_awaited()
+        ops.session.model.assert_not_awaited()
+        self.assertEqual(host.sets, 0)
+        self.assertEqual(path.read_bytes(), before)
+
+        restored = ui.unpack(await recovery.get(ops, ui.STATE))
+        self.assertEqual(restored["design"]["id"], design["id"])
+        controls = str(ui.composer_controls(restored))
+        self.assertIn("已恢复原实验", controls)
+        self.assertIn("检查点 1/4", controls)
