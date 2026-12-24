@@ -141,6 +141,9 @@ READER_FIELDS = {
     "prompt": (
         "mode", "active", "branches", "versions", "design", "width", "depth", "budget",
         "template", "direction", "seq", "schemaVersion",
+        # Stage prompts and the token cap ride on the top-level state (ideas.PARAM_KEYS);
+        # idea_defaults is the in-memory mirror of account-level settings.
+        "maxTokens", "designPrompt", "aggregatePrompt", "propagatePrompt", "idea_defaults",
     ),
     "tool": (*FIELDS, "mcp"),
     "report": ("active", "branches", "versions"),

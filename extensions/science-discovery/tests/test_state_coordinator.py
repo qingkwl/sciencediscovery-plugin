@@ -928,8 +928,13 @@ class StateReads(unittest.IsolatedAsyncioTestCase):
         host = ui.Research()
         ops = NS(session_context=NS(session_id="state-reads", metadata={"user_id": "id"}))
         host.inflight[host.sid(ops)] = turn
-        ops.state = NS(get=AsyncMock(side_effect=AssertionError("live read")),
-                       set=AsyncMock())
+        # Session state must come from the turn snapshot, never a live read. The
+        # account-level defaults that attach_defaults reads are a different ref.
+        async def get(ref):
+            if getattr(ref, "scope", "") == "application":
+                return StateSnapshot(False, None, 0)
+            raise AssertionError("live read")
+        ops.state = NS(get=AsyncMock(side_effect=get), set=AsyncMock())
         with patch.object(recovery, "snapshot_or_get", wraps=recovery.snapshot_or_get) as read:
             result = await agent_tools.invoke(host, ops, "stop_evolve_run", {"runId": "other"})
         self.assertEqual(result, {"status": "not_found"})
@@ -1003,7 +1008,9 @@ class TurnSnapshots(unittest.IsolatedAsyncioTestCase):
                 await plugin.start(self.event("你好"), ops, AsyncMock(return_value="out"))
             self.assertEqual([call.args[1] for call in capture.await_args_list],
                              [ui.graph_setting(ops), ui.STATE])
-            self.assertEqual(host.reads, ["session", "application", "session"])
+            # attach_defaults reads the account-level defaults once per turn entry,
+            # after the session state and before the graph preference capture.
+            self.assertEqual(host.reads, ["session", "application", "application", "session"])
             turn = plugin.inflight[plugin.sid(ops)]
             self.assertIn("brief", turn)
             self.assertEqual(turn["state_version"], version)
